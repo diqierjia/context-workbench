@@ -1,0 +1,412 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { apply, createWorkbenchUserMessage } from '../src/index.js'
+import type {
+  DshContextLike,
+  DshGenerateOptions,
+  DshMessage,
+  DshPreStepDecision,
+  DshPromptPresentation,
+  DshSessionEvent,
+  DshSessionLike,
+  DshToolDefinition,
+  DshWebServerRoute,
+} from '../src/dsh-types.js'
+
+function createMockRes() {
+  let body = ''
+  const headers: Record<string, string> = {}
+  const res = {
+    statusCode: 200,
+    setHeader(k: string, v: string) {
+      headers[k.toLowerCase()] = v
+    },
+    end(chunk?: string) {
+      if (chunk) body += chunk
+    },
+    getBody: () => body,
+    getHeaders: () => headers,
+  }
+  return res as unknown as ServerResponse & { getBody: () => string; getHeaders: () => Record<string, string> }
+}
+
+function createMockReq(method: string, url: string, jsonBody?: unknown): IncomingMessage {
+  const payload = jsonBody ? JSON.stringify(jsonBody) : ''
+  const stream = Readable.from(payload ? [Buffer.from(payload)] : [])
+  return Object.assign(stream, { method, url }) as unknown as IncomingMessage
+}
+
+function deepFreeze<T>(obj: T): T {
+  if (obj && typeof obj === 'object') {
+    Object.freeze(obj)
+    for (const val of Object.values(obj as Record<string, unknown>)) {
+      deepFreeze(val)
+    }
+  }
+  return obj
+}
+
+class MockDshSession implements DshSessionLike {
+  readonly id: string
+  private readonly log: DshSessionEvent[] = []
+  private readonly nodes: number[] = []
+  private readonly listeners: Array<(session: DshSessionLike, event: DshSessionEvent) => void>
+  public failNextAppend = false
+
+  constructor(id: string, listeners: Array<(session: DshSessionLike, event: DshSessionEvent) => void>) {
+    this.id = id
+    this.listeners = listeners
+  }
+
+  get surface() {
+    return { nodes: [...this.nodes] }
+  }
+
+  eventAt(seq: number) {
+    return this.log[seq]
+  }
+
+  snapshotEvents() {
+    return [...this.log]
+  }
+
+  deriveEventMessage(event: DshSessionEvent): DshMessage | null {
+    if (event.type === 'user/message') return (event.data as unknown as DshMessage) ?? null
+    if (event.type === 'system/message' || event.type === 'assistant/message' || event.type === 'tool/result') {
+      return ((event.data as { message?: DshMessage })?.message) ?? null
+    }
+    return null
+  }
+
+  deriveMessages(): DshMessage[] {
+    const out: DshMessage[] = []
+    for (const seq of this.nodes) {
+      const msg = this.deriveEventMessage(this.log[seq])
+      if (msg) out.push(msg)
+    }
+    return out
+  }
+
+  append(type: string, data: any, meta?: { surfaceOp?: any; sourceEventSeqs?: number[] }): DshSessionEvent {
+    if (this.failNextAppend) {
+      this.failNextAppend = false
+      throw new Error('simulated surface validation failure')
+    }
+    // Enforce real DSH UserMessage shape on user/message
+    if (type === 'user/message') {
+      assert.equal(typeof data?.id, 'string', 'user/message must carry top-level id')
+      assert.equal(data?.role, 'user', 'user/message must carry top-level role="user"')
+      assert.ok(Array.isArray(data?.content), 'user/message must carry top-level content[]')
+      assert.equal(typeof data?.source?.kind, 'string', 'user/message must carry top-level source.kind')
+    }
+    const seq = this.log.length
+    const event: DshSessionEvent = {
+      seq,
+      type,
+      data,
+      surfaceOp: meta?.surfaceOp,
+      sourceEventSeqs: meta?.sourceEventSeqs,
+    }
+    if (meta?.surfaceOp === 'append') {
+      this.nodes.push(seq)
+    } else if (meta?.surfaceOp && meta.surfaceOp.op === 'replace') {
+      const sIdx = this.nodes.indexOf(meta.surfaceOp.startSeq)
+      const eIdx = this.nodes.indexOf(meta.surfaceOp.endSeq)
+      assert.ok(sIdx !== -1 && eIdx !== -1 && sIdx <= eIdx, 'replace range must exist on surface')
+      const shadowed = this.nodes.slice(sIdx, eIdx + 1)
+      assert.deepEqual(meta.sourceEventSeqs, shadowed, 'sourceEventSeqs must match all shadowed nodes')
+      this.nodes.splice(sIdx, eIdx - sIdx + 1, seq)
+    }
+    this.log.push(event)
+    for (const fn of this.listeners) fn(this, event)
+    return event
+  }
+}
+
+test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prompt, pre-step tail usage, 95% compaction pointer, and Web API', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-plugin-test-'))
+  const registeredTools = new Map<string, DshToolDefinition>()
+  const promptSections: Array<{ name: string; text: string }> = []
+  const listeners = new Map<string, Array<(...args: any[]) => any>>()
+  const routes: DshWebServerRoute[] = []
+
+  const mockCtx: DshContextLike = {
+    systemPrompt: {
+      section(spec) {
+        promptSections.push({ name: spec.name, text: spec.text })
+        return () => {}
+      },
+    },
+    tools: {
+      register(tool) {
+        assert.equal(tool.parameters.type, 'object')
+        assert.ok(tool.parameters.properties && typeof tool.parameters.properties === 'object')
+        registeredTools.set(tool.name, tool as DshToolDefinition)
+        return () => {}
+      },
+    },
+    on(event, listener) {
+      const list = listeners.get(event) || []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {}
+    },
+    get(serviceName) {
+      if (serviceName === 'webServer') {
+        return {
+          register(route: DshWebServerRoute) {
+            routes.push(route)
+            return () => {}
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const dispose = apply(mockCtx, {
+    dataDir: dir,
+    minEvictTokens: 20,
+    contextWindowTokens: 2_000,
+    warnThresholdRatio: 0.2,
+  })
+
+  assert.equal(promptSections.length, 1)
+  assert.deepEqual([...registeredTools.keys()].sort(), ['wb_evict', 'wb_pin', 'wb_retrieve', 'wb_unpin'])
+  assert.equal(routes.length, 1)
+
+  const sessionEventHooks = listeners.get('session/event') || []
+  const preStepHooks = listeners.get('agent/pre-step') || []
+  const assembleHooks = listeners.get('system-prompt/assemble') || []
+  const streamHooks = listeners.get('llm/stream') || []
+
+  const session = new MockDshSession('demo-sess', sessionEventHooks)
+
+  // Node 0: system prompt; Node 1: initial human task (protected from #s1..#sN)
+  session.append(
+    'system/message',
+    { turn: 1, step: 1, message: { id: 'sys-0', role: 'system', content: [{ type: 'text', text: 'Base system prompt' }], source: { kind: 'system-prompt' } } },
+    { surfaceOp: 'append' },
+  )
+  session.append(
+    'user/message',
+    { id: 'u-1', role: 'user', content: [{ type: 'text', text: 'Investigate benchmark regression in sglang' }], source: { kind: 'user' } },
+    { surfaceOp: 'append' },
+  )
+
+  // Step 1 (assistant + tool/result) -> #s1
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 1, message: { id: 'a-1', role: 'assistant', content: [{ type: 'text', text: 'Running benchmark step 1.' }], source: { kind: 'model', provider: 'p', model: 'm' } } },
+    { surfaceOp: 'append' },
+  )
+  session.append(
+    'tool/result',
+    { message: { id: 't-1', role: 'tool', toolCallId: 'c-1', content: [{ type: 'text', text: 'Step 1 benchmark log '.repeat(40) }], source: { kind: 'tool', callId: 'c-1' } } },
+    { surfaceOp: 'append' },
+  )
+
+  // pre-step after tool/result MUST inject tail usage notice (active tool loop!)
+  const preStep2: DshPreStepDecision = await preStepHooks[0](
+    { agent: { session }, messages: [], turn: 1, step: 2 },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(preStep2.kind, 'enter')
+  assert.equal(preStep2.messages.length, 1)
+  const usageText2 = preStep2.messages[0].content[0].text || ''
+  assert.match(usageText2, /\[Workbench \| next #s2 \| on desk: #s1\]/)
+  // Commit that usage notice onto the surface (between #s1 and #s2)
+  session.append('user/message', preStep2.messages[0], { surfaceOp: 'append' })
+
+  // Step 2 (assistant + tool/result) -> #s2
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 2, message: { id: 'a-2', role: 'assistant', content: [{ type: 'text', text: 'Inspecting retry.py in step 2.' }], source: { kind: 'model', provider: 'p', model: 'm' } } },
+    { surfaceOp: 'append' },
+  )
+  session.append(
+    'tool/result',
+    { message: { id: 't-2', role: 'tool', toolCallId: 'c-2', content: [{ type: 'text', text: 'Step 2 retry trace '.repeat(40) }], source: { kind: 'tool', callId: 'c-2' } } },
+    { surfaceOp: 'append' },
+  )
+
+  // Step 3 (currently executing step calling wb_evict) -> #s3
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 3, message: { id: 'a-3', role: 'assistant', content: [{ type: 'text', text: 'Evicting steps 1-2 mid-turn.' }], source: { kind: 'model', provider: 'p', model: 'm' } } },
+    { surfaceOp: 'append' },
+  )
+
+  // Verify system-prompt/assemble is byte-identical (empty) when there are no pins — no dynamic counts in system prompt!
+  const asm1: DshPromptPresentation = { sections: [] }
+  await assembleHooks[0](asm1, { agent: { session } }, async () => asm1)
+  assert.equal(asm1.sections.length, 0)
+
+  // Verify pre-step does NOT inject when a turn is closing (messages=[] and latest surface node is assistant/message)
+  const closingDecision: DshPreStepDecision = await preStepHooks[0](
+    { agent: { session }, messages: [], turn: 1, step: 4 },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+  assert.equal(closingDecision.kind, 'enter')
+  assert.equal(closingDecision.messages.length, 0, 'must not append usage notice when turn is closing')
+
+  // Simulate surface failure -> wb_evict MUST fail loudly, NOT silently fake success
+  const evictTool = registeredTools.get('wb_evict')!
+  session.failNextAppend = true
+  const failedEvict = await evictTool.execute(
+    { from_round: 1, to_round: 2, title: 'Failed attempt', note: 'Should fail cleanly.' },
+    { agent: { session } },
+  )
+  assert.match(String(failedEvict), /Failed to commit eviction/)
+
+  // Real mid-turn wb_evict of #s1..#s2 -> sweeps intermediate usage notice into sourceEventSeqs & keeps initial task!
+  const evictOut = await evictTool.execute(
+    {
+      from_round: 1,
+      to_round: 2,
+      title: 'Benchmark & retry logs',
+      note: 'Benchmark finished cleanly; retry bug located in retry.py:42.',
+    },
+    { agent: { session } },
+  )
+  assert.match(String(evictOut), /Evicted #s1–#s2 as ev-1/)
+  // Surface should now have: [system(0), initialTask(1), evictNote(seq), step3Assistant(7)]
+  const derivedTexts = session.deriveMessages().map(m =>
+    typeof m.content === 'string' ? m.content : m.content.map(b => b.text || '').join('\n'),
+  )
+  assert.ok(derivedTexts.some(t => t.includes('Investigate benchmark regression in sglang')), 'initial task preserved')
+  assert.ok(derivedTexts.some(t => t.includes('[WORKBENCH NOTE ev-1 | #s1–#s2')), 'note replaced #s1-#s2')
+  assert.ok(!derivedTexts.some(t => t.includes('Step 1 benchmark log')), 'step 1 noise removed from surface')
+
+  // Pin lines from evicted #s1 -> now system-prompt/assemble injects ONLY pinned invariants with interpolate: false
+  const pinTool = registeredTools.get('wb_pin')!
+  await pinTool.execute({ round: 1, lines: '1-4', label: 'Benchmark header' }, { agent: { session } })
+
+  const asm2: DshPromptPresentation = { sections: [] }
+  await assembleHooks[0](asm2, { agent: { session } }, async () => asm2)
+  assert.equal(asm2.sections.length, 1)
+  assert.equal(asm2.sections[0].interpolate, false)
+  assert.match(asm2.sections[0].text, /Workbench Pinned Invariants/)
+  assert.match(asm2.sections[0].text, /Benchmark header/)
+  assert.ok(!asm2.sections[0].text.includes('[Workbench Status]'), 'no dynamic status counts in system prompt')
+
+  // Deep-frozen llm/stream observer records real breakdown without mutating options or shifting round IDs
+  const frozenOptions: DshGenerateOptions = deepFreeze({
+    sessionId: 'demo-sess',
+    messages: session.deriveMessages(),
+  })
+  let zeroArgs = false
+  for await (const _chunk of streamHooks[0](frozenOptions, async function* (...nextArgs: unknown[]) {
+    zeroArgs = nextArgs.length === 0
+    yield { type: 'text', delta: 'ok' }
+  })) {
+    // consume
+  }
+  assert.equal(zeroArgs, true)
+
+  // Simulate 95% fallback compaction compacting both ev-1 note and earlier history
+  const surfaceBeforeCompact = session.surface.nodes
+  const compactTargets = surfaceBeforeCompact.slice(1, surfaceBeforeCompact.length) // keep node 0 system prompt
+  session.append(
+    'user/message',
+    {
+      id: 'compact-summary-1',
+      role: 'user',
+      content: [{ type: 'text', text: 'Compaction summary of earlier work.' }],
+      source: { kind: 'compaction' },
+    },
+    {
+      surfaceOp: { op: 'replace', startSeq: compactTargets[0], endSeq: compactTargets[compactTargets.length - 1] },
+      sourceEventSeqs: compactTargets,
+    },
+  )
+
+  // Next pre-step should include the concise 1-line [Workbench Archive] pointer, NOT dump old eviction notes verbatim!
+  const postCompactPreStep: DshPreStepDecision = await preStepHooks[0](
+    {
+      agent: { session },
+      messages: [createWorkbenchUserMessage('Next user follow-up', 'user', 'usage-line')],
+      turn: 2,
+      step: 1,
+    },
+    async () => ({
+      kind: 'enter',
+      messages: [{ id: 'u-2', role: 'user', content: [{ type: 'text', text: 'Continue fixing retry.py' }], source: { kind: 'user' } }],
+    }),
+  )
+  assert.equal(postCompactPreStep.kind, 'enter')
+  const postCompactNotice = postCompactPreStep.messages[postCompactPreStep.messages.length - 1].content[0].text || ''
+  assert.match(postCompactNotice, /\[Workbench Archive\] Earlier steps #s1–#s3/)
+  assert.ok(!postCompactNotice.includes('Benchmark finished cleanly'), 'old eviction note text must NOT be dumped verbatim after 95% compaction')
+
+  // Pins still survive 95% compaction intact!
+  const asm3: DshPromptPresentation = { sections: [] }
+  await assembleHooks[0](asm3, { agent: { session } }, async () => asm3)
+  assert.equal(asm3.sections.length, 1)
+  assert.match(asm3.sections[0].text, /Benchmark header/)
+
+  // Web API checks: GET /session, GET /replay.html, and POST /restore removed (404)
+  const routeHandler = routes[0].handler
+  const resJson = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess'), resJson)
+  assert.equal(resJson.statusCode, 200)
+  const parsed = JSON.parse(resJson.getBody())
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.state.evictions[0].surfaceApplied, true)
+  assert.equal(parsed.state.evictions[0].compacted, true)
+  assert.equal(parsed.state.stats.compactCount, 1)
+
+  const resReplay = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/replay.html'), resReplay)
+  assert.equal(resReplay.statusCode, 200)
+  assert.match(resReplay.getBody(), /上下文工作台 · 会话回放/)
+  assert.match(resReplay.getBody(), /轮次分割（竖虚线）/)
+  assert.equal(parsed.state.snapshots[0].conversationTurn, 1)
+
+  const resRestore = createMockRes()
+  await routeHandler(createMockReq('POST', '/api/context-workbench/session/demo-sess/restore', { note_id: 'ev-1' }), resRestore)
+  assert.equal(resRestore.statusCode, 404, 'manual restore route should be disabled')
+
+  dispose()
+})
+
+test('registerWorkbenchRoutes supports deferred Cordis ctx.inject(["webServer"]) when webServer initializes later', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-deferred-ws-'))
+  const deferredCallbacks: Array<(c: DshContextLike) => void> = []
+  const routes: DshWebServerRoute[] = []
+
+  const mockCtx: DshContextLike = {
+    get: () => undefined,
+    inject(deps, cb) {
+      if (deps.includes('webServer')) deferredCallbacks.push(cb)
+    },
+  }
+
+  const dispose = apply(mockCtx, { dataDir: dir })
+  assert.equal(routes.length, 0)
+  assert.equal(deferredCallbacks.length, 1)
+
+  // Simulate webServer becoming ready later
+  deferredCallbacks[0]({
+    get(name) {
+      if (name === 'webServer') {
+        return {
+          register(route: DshWebServerRoute) {
+            routes.push(route)
+            return () => {}
+          },
+        }
+      }
+      return undefined
+    },
+  })
+
+  assert.equal(routes.length, 1)
+  assert.equal(routes[0].path, '/api/context-workbench')
+  dispose()
+})

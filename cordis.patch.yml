@@ -1,0 +1,5 @@
+# DeepSeek Harness bundle patch for Context Workbench
+# Loads the host Cordis plugin; `dsh.client` in package.json loads ./client in Web/Desktop UI.
+- insert:
+    - id: context-workbench
+      name: context-workbench-dsh
