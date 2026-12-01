@@ -10,16 +10,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v5'
+    const STYLE_ID = 'cw-dsh-styles-v6'
 
     const SEGMENTS = [
-      { key: 'systemTokens', label: '系统提示', color: '#6366f1' },
-      { key: 'pinTokens', label: '常驻固定', color: '#e11d48' },
-      { key: 'activeTurnTokens', label: '指令回复', color: '#2563eb' },
-      { key: 'toolResultTokens', label: '工具结果', color: '#d97706' },
-      { key: 'noteTokens', label: '语义便条', color: '#0d9488' },
-      { key: 'retrievedTokens', label: '取回原文', color: '#0284c7' },
-      { key: 'usageLineTokens', label: '用量行', color: '#a8a29e' },
+      { key: 'system', label: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
+      { key: 'pin', label: '常驻固定', color: '#e11d48', sum: b => b.pinTokens || 0 },
+      { key: 'dialog', label: '对话内容', color: '#2563eb', sum: b => b.activeTurnTokens || 0 },
+      { key: 'tool', label: '工具输出', color: '#d97706', sum: b => (b.toolResultTokens || 0) + (b.retrievedTokens || 0) },
+      { key: 'note', label: '工作台便条', color: '#059669', sum: b => (b.noteTokens || 0) + (b.usageLineTokens || 0) },
     ]
 
     function fmtK(n) {
@@ -116,12 +114,74 @@ window.__ModuleLoader__.load({
         .cw-curve-svg { width: 100%; height: auto; display: block; }
         .cw-divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
         .cw-bar {
-          display: flex; gap: 3px; height: 10px; border-radius: 99px;
-          overflow: hidden; margin-bottom: 12px; background: #f5f4f0;
+          display: flex; height: 14px; border-radius: 6px;
+          overflow: hidden; margin-bottom: 12px; background: #f2f0eb;
         }
-        .cw-seg { height: 100%; border-radius: 99px; min-width: 4px; transition: width 0.25s ease; }
+        .cw-seg {
+          height: 100%; min-width: 8px; cursor: pointer;
+          border-right: 1px solid #ffffff;
+          transition: width 0.25s ease, opacity 0.15s ease, filter 0.15s ease;
+        }
+        .cw-seg:last-child { border-right: none; }
+        .cw-seg:hover { filter: brightness(1.08); }
+        .cw-seg.is-dim { opacity: 0.38; }
         .cw-legend { display: flex; flex-wrap: wrap; gap: 14px 18px; font-size: 12px; color: #57534e; }
+        .cw-seg-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+        .cw-seg-btn {
+          display: inline-flex; align-items: center; gap: 6px;
+          padding: 5px 11px; border-radius: 8px;
+          border: 1px solid #e7e5e0; background: #ffffff;
+          font-size: 12px; color: #44403c; cursor: pointer;
+          transition: all 0.15s ease; line-height: 1.3;
+        }
+        .cw-seg-btn:hover { border-color: #c7c2b8; background: #faf9f6; color: #1c1917; }
+        .cw-seg-btn.is-active {
+          border-color: #1c1917; background: #f5f4f0; color: #1c1917; font-weight: 600;
+          box-shadow: 0 1px 2px rgba(28,25,23,0.06);
+        }
+        .cw-seg-btn.is-empty { color: #a8a29e; border-color: #f2f0eb; background: #fafaf9; cursor: default; }
+        .cw-seg-btn.is-empty:hover { border-color: #f2f0eb; background: #fafaf9; color: #a8a29e; }
+        .cw-swatch { width: 9px; height: 9px; border-radius: 2.5px; display: inline-block; flex-shrink: 0; }
         .cw-dot { width: 8px; height: 8px; border-radius: 99px; display: inline-block; margin-right: 6px; vertical-align: middle; }
+        .cw-detail-drawer {
+          margin-top: 14px; padding: 14px 16px;
+          background: #faf9f6; border: 1px solid #e7e5e0; border-radius: 12px;
+        }
+        .cw-detail-head {
+          display: flex; justify-content: space-between; align-items: center; gap: 10px;
+          margin-bottom: 12px; flex-wrap: wrap;
+        }
+        .cw-detail-title {
+          display: inline-flex; align-items: center; gap: 8px;
+          font-size: 13px; font-weight: 600; color: #1c1917;
+        }
+        .cw-detail-item {
+          background: #ffffff; border: 1px solid #eceae4; border-radius: 10px;
+          padding: 12px 14px; margin-bottom: 10px;
+        }
+        .cw-detail-item:last-child { margin-bottom: 0; }
+        .cw-detail-item-head {
+          display: flex; justify-content: space-between; align-items: center;
+          gap: 8px; margin-bottom: 8px; flex-wrap: wrap;
+        }
+        .cw-detail-item-title {
+          display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap;
+          font-size: 12.5px; font-weight: 600; color: #1c1917;
+        }
+        .cw-detail-tag {
+          font-size: 10.5px; padding: 1px 7px; border-radius: 999px;
+          background: #f2f0eb; color: #57534e; font-weight: 500;
+        }
+        .cw-detail-sub { font-size: 11.5px; color: #78716c; font-weight: 400; }
+        .cw-detail-pre {
+          margin: 0; padding: 10px 12px; border-radius: 8px;
+          background: #fafaf9; border: 1px solid #f0eee9;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 11.5px; line-height: 1.6; color: #292524;
+          white-space: pre-wrap; word-break: break-word;
+          max-height: 300px; overflow: auto;
+        }
+        .cw-detail-pre.is-expanded { max-height: none; }
         .cw-cols { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; margin-bottom: 20px; }
         @media (max-width: 820px) { .cw-cols { grid-template-columns: 1fr; } }
         .cw-note-card {
@@ -276,6 +336,10 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [selectedTurnIdx, setSelectedTurnIdx] = React.useState(null)
+      const [selectedSeg, setSelectedSeg] = React.useState(null)
+      const [stepDetail, setStepDetail] = React.useState(null)
+      const [stepDetailLoading, setStepDetailLoading] = React.useState(false)
+      const [expandedItems, setExpandedItems] = React.useState({})
 
       React.useEffect(() => {
         if (propSessionId) {
@@ -314,6 +378,36 @@ window.__ModuleLoader__.load({
         const timer = setInterval(load, 4000)
         return () => clearInterval(timer)
       }, [load])
+
+      const snapsPre = data?.state?.snapshots || []
+      const activeIdxPre = selectedTurnIdx == null
+        ? Math.max(0, snapsPre.length - 1)
+        : Math.min(selectedTurnIdx, Math.max(0, snapsPre.length - 1))
+      const activeSnapTurn = snapsPre[activeIdxPre]?.turn ?? null
+
+      React.useEffect(() => {
+        if (!selectedSeg || activeSnapTurn == null) return
+        let cancelled = false
+        setStepDetailLoading(true)
+        setExpandedItems({})
+        fetch(`${API_BASE}/session/${encodeURIComponent(sessionId)}/step/${activeSnapTurn}`)
+          .then(r => r.json())
+          .then(j => {
+            if (!cancelled && j?.ok && j.detail) {
+              setStepDetail(j.detail)
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (!cancelled) setStepDetailLoading(false)
+          })
+        return () => { cancelled = true }
+      }, [sessionId, activeSnapTurn, selectedSeg])
+
+      const toggleSeg = (segKey, hasValue) => {
+        if (!hasValue && selectedSeg !== segKey) return
+        setSelectedSeg(prev => (prev === segKey ? null : segKey))
+      }
 
       const postAction = async (path, payload) => {
         setBusy(true)
@@ -431,27 +525,90 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cw-bar' },
               breakdown && deskTokens > 0
                 ? SEGMENTS.map(seg => {
-                    const val = breakdown[seg.key] || 0
+                    const val = seg.sum(breakdown)
                     if (val <= 0) return null
+                    const isDim = selectedSeg && selectedSeg !== seg.key
                     return h('div', {
                       key: seg.key,
-                      className: 'cw-seg',
-                      title: `${seg.label}：${fmtK(val)} Token`,
+                      className: `cw-seg${isDim ? ' is-dim' : ''}`,
+                      title: `${seg.label}：${fmtK(val)} Token（点击查看详情）`,
+                      onClick: () => toggleSeg(seg.key, true),
                       style: { width: `${(val / deskTokens) * 100}%`, background: seg.color },
                     })
                   })
                 : null,
             ),
-            h('div', { className: 'cw-legend' },
+            h('div', { className: 'cw-seg-pills' },
               SEGMENTS.map(seg => {
-                const val = breakdown ? (breakdown[seg.key] || 0) : 0
+                const val = breakdown ? seg.sum(breakdown) : 0
                 const ratio = deskTokens > 0 ? Math.round((val / deskTokens) * 100) : 0
-                return h('span', { key: seg.key },
-                  h('i', { className: 'cw-dot', style: { background: seg.color } }),
-                  `${seg.label} ${fmtK(val)}${val > 0 ? ` (${ratio}%)` : ''}`,
+                const isActive = selectedSeg === seg.key
+                const isEmpty = val <= 0
+                return h('button', {
+                  key: seg.key,
+                  type: 'button',
+                  className: `cw-seg-btn${isActive ? ' is-active' : ''}${isEmpty ? ' is-empty' : ''}`,
+                  disabled: isEmpty && !isActive,
+                  onClick: () => toggleSeg(seg.key, !isEmpty),
+                  title: isEmpty ? `${seg.label}：本步为 0` : `点击查看本步「${seg.label}」具体内容`,
+                },
+                  h('i', { className: 'cw-swatch', style: { background: seg.color } }),
+                  h('span', null, `${seg.label} ${fmtK(val)}${val > 0 ? ` (${ratio}%)` : ''}`),
+                  !isEmpty ? h('span', { style: { fontSize: '10px', color: '#78716c', marginLeft: '2px' } }, isActive ? '▴' : '▾') : null,
                 )
               }),
             ),
+            selectedSeg
+              ? (() => {
+                  const segMeta = SEGMENTS.find(s => s.key === selectedSeg)
+                  const detailMatchesTurn = stepDetail && activeSnap && stepDetail.turn === activeSnap.turn
+                  const items = detailMatchesTurn ? (stepDetail.segments?.[selectedSeg] || []) : []
+                  const segTokens = breakdown && segMeta ? segMeta.sum(breakdown) : 0
+                  return h('div', { className: 'cw-detail-drawer', 'data-segment-drawer': selectedSeg },
+                    h('div', { className: 'cw-detail-head' },
+                      h('div', { className: 'cw-detail-title' },
+                        h('i', { className: 'cw-swatch', style: { background: segMeta?.color || '#475569' } }),
+                        h('span', null, `${activeSnap ? `第 ${activeSnap.turn} 步 · ` : ''}${segMeta?.label || ''}`),
+                        h('span', { className: 'cw-detail-sub' }, `${items.length} 条 · ${fmtK(segTokens)} Token`),
+                      ),
+                      h('button', {
+                        type: 'button',
+                        className: 'cw-link-btn',
+                        onClick: () => setSelectedSeg(null),
+                      }, '收起'),
+                    ),
+                    stepDetailLoading && !detailMatchesTurn
+                      ? h('div', { className: 'cw-card-sub' }, '正在加载该步骤原文…')
+                      : items.length === 0
+                        ? h('div', { className: 'cw-card-sub' }, '本步该分类下无具体内容。')
+                        : items.map((item, idx) => {
+                            const itemKey = `${activeSnap?.turn || 0}-${selectedSeg}-${idx}`
+                            const isLong = (item.content || '').length > 1200
+                            const isExpanded = !!expandedItems[itemKey]
+                            return h('div', { key: itemKey, className: 'cw-detail-item' },
+                              h('div', { className: 'cw-detail-item-head' },
+                                h('div', { className: 'cw-detail-item-title' },
+                                  h('span', null, item.title),
+                                  item.tag ? h('span', { className: 'cw-detail-tag' }, item.tag) : null,
+                                  item.subtitle ? h('span', { className: 'cw-detail-sub' }, item.subtitle) : null,
+                                ),
+                                h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                                  h('span', { className: 'cw-detail-sub' }, `${fmtK(item.tokens)} Token`),
+                                  isLong
+                                    ? h('button', {
+                                        type: 'button',
+                                        className: 'cw-link-btn',
+                                        onClick: () => setExpandedItems(prev => ({ ...prev, [itemKey]: !prev[itemKey] })),
+                                      }, isExpanded ? '收起长文' : '展开全部')
+                                    : null,
+                                ),
+                              ),
+                              h('pre', { className: `cw-detail-pre${isExpanded ? ' is-expanded' : ''}` }, item.content),
+                            )
+                          }),
+                  )
+                })()
+              : null,
           ),
 
           h('div', { className: 'cw-cols' },

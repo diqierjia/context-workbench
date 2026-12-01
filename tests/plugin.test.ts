@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -302,11 +301,12 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.match(asm2.sections[0].text, /Benchmark header/)
   assert.ok(!asm2.sections[0].text.includes('[Workbench Status]'), 'no dynamic status counts in system prompt')
 
-  // Deep-frozen llm/stream observer records real breakdown + API usage without mutating options or shifting round IDs
+  // Deep-frozen llm/stream observer records real breakdown + API usage + per-step verbatim details without mutating options
   const frozenOptions: DshGenerateOptions = deepFreeze({
     sessionId: 'demo-sess',
     model: 'deepseek-v4.1-flash-1017',
     provider: 'deepseek',
+    system: `Base system prompt\n\n${asm2.sections[0].text}`,
     messages: session.deriveMessages(),
   })
   let zeroArgs = false
@@ -402,7 +402,45 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.ok(!replayHtml.includes('累计收走 / 固定取回'), 'removed redundant evict/pin summary card')
   assert.match(replayHtml, /function polylinePath/)
   assert.ok(!replayHtml.includes('smoothPath'), 'replay chart must use straight polylines, not Bezier curves')
+  assert.match(replayHtml, /系统提示/)
+  assert.match(replayHtml, /常驻固定/)
+  assert.match(replayHtml, /对话内容/)
+  assert.match(replayHtml, /工具输出/)
+  assert.match(replayHtml, /工作台便条/)
+  assert.match(replayHtml, /detail-drawer/)
+  assert.match(replayHtml, /stepDetails/)
+  assert.ok(!replayHtml.includes('指令回复'), 'replay should use simplified 5-category labels')
+  assert.ok(!replayHtml.includes('用量行'), 'replay should not show standalone usage-line category')
   assert.equal(parsed.state.snapshots[0].conversationTurn, 1)
+
+  // Step detail API: returns exact 5-bucket verbatim content for step 1, 404 for unknown step
+  const resStep1 = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/step/1'), resStep1)
+  assert.equal(resStep1.statusCode, 200)
+  const step1Body = JSON.parse(resStep1.getBody())
+  assert.equal(step1Body.ok, true)
+  assert.equal(step1Body.detail.turn, 1)
+  assert.ok(!step1Body.detail.fallback)
+  assert.equal(step1Body.detail.segments.system.length, 1)
+  assert.match(step1Body.detail.segments.system[0].content, /Base system prompt/)
+  assert.ok(!step1Body.detail.segments.system[0].content.includes('Workbench Pinned Invariants'), 'system detail must separate out pins')
+  assert.equal(step1Body.detail.segments.pin.length, 1)
+  assert.equal(step1Body.detail.segments.pin[0].title, 'Benchmark header')
+  assert.ok(step1Body.detail.segments.note.some((n: { tag?: string; content: string }) => n.tag === '语义便条' && n.content.includes('ev-1')))
+  assert.ok(step1Body.detail.segments.dialog.some((d: { content: string }) => d.content.includes('Investigate benchmark regression in sglang')))
+
+  const resStepMissing = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/step/999'), resStepMissing)
+  assert.equal(resStepMissing.statusCode, 404)
+
+  // Legacy fallback: removing step-1.json still returns graceful fallback detail with pins
+  rmSync(join(dir, 'demo-sess', 'steps', 'step-1.json'), { force: true })
+  const resStep1Fallback = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/step/1'), resStep1Fallback)
+  assert.equal(resStep1Fallback.statusCode, 200)
+  const fallbackBody = JSON.parse(resStep1Fallback.getBody())
+  assert.equal(fallbackBody.detail.fallback, true)
+  assert.equal(fallbackBody.detail.segments.pin.length, 1)
 
   const resRestore = createMockRes()
   await routeHandler(createMockReq('POST', '/api/context-workbench/session/demo-sess/restore', { note_id: 'ev-1' }), resRestore)
@@ -509,4 +547,12 @@ test('pricing helpers compute exact RMB cache hit rate, actual cost, counterfact
   assert.match(clientSrc, /不用工作台理论花费/)
   assert.ok(!clientSrc.includes('原始累加体积'), 'client.js should not render redundant raw volume card')
   assert.ok(!clientSrc.includes('累计收走 / 固定取回'), 'client.js should not render redundant evict/pin summary card')
+  assert.match(clientSrc, /cw-dsh-styles-v6/)
+  assert.match(clientSrc, /cw-detail-drawer/)
+  assert.match(clientSrc, /\/step\//)
+  assert.match(clientSrc, /对话内容/)
+  assert.match(clientSrc, /工具输出/)
+  assert.match(clientSrc, /工作台便条/)
+  assert.ok(!clientSrc.includes('指令回复'), 'client.js should use simplified 5-category labels')
+  assert.ok(!clientSrc.includes('用量行'), 'client.js should not show standalone usage-line category')
 })

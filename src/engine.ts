@@ -25,6 +25,9 @@ import {
   type PinBlock,
   type RoundRecord,
   type SessionCostSummary,
+  type StepDetail,
+  type StepSegmentItem,
+  type StepSegmentKey,
   type StepUsageMetrics,
   type TurnSnapshot,
   type WorkbenchConfig,
@@ -1309,7 +1312,7 @@ export class WorkbenchEngine {
       }
     }
 
-    // Measure actual system prompt & pin tokens without double-counting
+    // Measure actual system prompt & pin tokens without double-counting, and collect 5-bucket step details
     const systemText = extractSystemText(options.system, rawMessages)
     const totalSystemTokens = estimateTokens(systemText)
     const pinBlock = this.buildPinnedPrefixBlock(state)
@@ -1317,28 +1320,144 @@ export class WorkbenchEngine {
     const pinAlreadyInSystem = pinBlock.length > 0 && systemText.includes(PIN_SECTION_HEADER)
     const systemTokens = pinAlreadyInSystem ? Math.max(0, totalSystemTokens - pinTokens) : totalSystemTokens
 
+    const segments: Record<StepSegmentKey, StepSegmentItem[]> = {
+      system: [],
+      pin: [],
+      dialog: [],
+      tool: [],
+      note: [],
+    }
+
+    // 1. System prompt (with injected pin block cleanly separated out so there is no duplication)
+    let cleanSystemText = systemText
+    if (pinAlreadyInSystem) {
+      if (pinBlock && cleanSystemText.includes(pinBlock)) {
+        cleanSystemText = cleanSystemText.replace(pinBlock, '').trim()
+      } else {
+        const hdrIdx = cleanSystemText.indexOf(PIN_SECTION_HEADER)
+        if (hdrIdx >= 0) {
+          cleanSystemText = cleanSystemText.slice(0, hdrIdx).trim()
+        }
+      }
+    }
+    if (cleanSystemText.trim()) {
+      segments.system.push({
+        title: '系统提示词',
+        subtitle: '固定规则与工具定义',
+        tokens: systemTokens,
+        content: cleanSystemText.trim(),
+      })
+    }
+
+    // 2. Pinned invariants (only when actually present in system prompt sent to model)
+    if (pinAlreadyInSystem) {
+      if (state.pins.length > 0) {
+        for (const p of state.pins) {
+          segments.pin.push({
+            title: p.label,
+            subtitle: `来自第 ${p.round} 步${p.lines ? ` · L${p.lines}` : ''}`,
+            tag: p.id,
+            tokens: p.tokens,
+            content: p.content,
+          })
+        }
+      } else if (pinBlock) {
+        segments.pin.push({
+          title: '常驻固定内容',
+          tokens: pinTokens,
+          content: pinBlock,
+        })
+      }
+    }
+
     let activeTurnTokens = 0
     let toolResultTokens = 0
     let noteTokens = 0
     let retrievedTokens = 0
     let usageLineTokens = 0
+    let userMsgCount = 0
+    let assistantMsgCount = 0
+    let toolMsgCount = 0
 
     for (const msg of rawMessages) {
       if (msg.role === 'system') continue
       const tok = estimateMessageTokens(msg)
+      const baseText = extractMessageText(msg)
+      const toolCallsFormatted =
+        Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0
+          ? msg.tool_calls
+              .map(rawTc => {
+                const tc = rawTc as { name?: string; arguments?: unknown; function?: { name?: string; arguments?: unknown } } | null
+                const fn = tc?.function
+                const name = fn?.name || tc?.name || 'tool'
+                const args = typeof fn?.arguments === 'string' ? fn.arguments : JSON.stringify(fn?.arguments ?? tc?.arguments ?? '')
+                return `[调用工具 ${name}]\n${args}`
+              })
+              .join('\n\n')
+          : ''
+      const fullContent = [baseText.trim(), toolCallsFormatted.trim()].filter(Boolean).join('\n\n')
+
       if (isWorkbenchEvictNoteMessage(msg)) {
         noteTokens += tok
+        const headerMatch = /^\[WORKBENCH NOTE\s+(ev-\d+)\s*\|\s*([^\]]+)\]/m.exec(fullContent)
+        segments.note.push({
+          title: headerMatch ? `语义便条 ${headerMatch[1]}` : '工作台语义便条',
+          subtitle: headerMatch ? headerMatch[2].trim() : undefined,
+          tag: '语义便条',
+          tokens: tok,
+          content: fullContent,
+        })
       } else if (isWorkbenchUsageMessage(msg)) {
         usageLineTokens += tok
+        segments.note.push({
+          title: '工作台状态行',
+          subtitle: '附加在请求末尾的步号与预算提示',
+          tag: '状态行',
+          tokens: tok,
+          content: fullContent,
+        })
       } else if (msg.role === 'tool') {
-        const txt = extractMessageText(msg)
-        if (txt.includes('Retrieved #s')) {
+        toolMsgCount++
+        if (baseText.includes('Retrieved #s')) {
           retrievedTokens += tok
+          const retMatch = /Retrieved #s(\d+)(?:\s*\(([^)]+)\))?/.exec(baseText)
+          segments.tool.push({
+            title: retMatch ? `取回第 ${retMatch[1]} 步原文` : `取回归档原文 #${toolMsgCount}`,
+            subtitle: retMatch?.[2] || (msg.toolCallId ? `call: ${msg.toolCallId}` : undefined),
+            tag: '取回原文',
+            tokens: tok,
+            content: fullContent,
+          })
         } else {
           toolResultTokens += tok
+          const toolName = msg.name || (msg.source as { toolName?: string } | undefined)?.toolName
+          segments.tool.push({
+            title: toolName ? `工具输出 · ${toolName}` : `工具输出 #${toolMsgCount}`,
+            subtitle: msg.toolCallId ? `call: ${msg.toolCallId}` : undefined,
+            tokens: tok,
+            content: fullContent || '(空输出)',
+          })
         }
       } else {
         activeTurnTokens += tok
+        if (msg.role === 'user') {
+          userMsgCount++
+          const isCompaction = (msg.source as { kind?: string } | undefined)?.kind === 'compaction'
+          segments.dialog.push({
+            title: isCompaction ? '兜底压缩摘要' : `用户消息 #${userMsgCount}`,
+            tag: isCompaction ? '兜底摘要' : '用户',
+            tokens: tok,
+            content: fullContent || '(空消息)',
+          })
+        } else {
+          assistantMsgCount++
+          segments.dialog.push({
+            title: `助手回复 #${assistantMsgCount}`,
+            tag: '助手',
+            tokens: tok,
+            content: fullContent || '(空回复)',
+          })
+        }
       }
     }
 
@@ -1464,8 +1583,120 @@ export class WorkbenchEngine {
       state.snapshots.splice(0, state.snapshots.length - 500)
     }
 
+    this.store.writeStepDetail(sessionId, snapshot.turn, {
+      turn: snapshot.turn,
+      conversationTurn,
+      timestamp: nowIso,
+      totalTokens: totalDeskTokens,
+      segments,
+    })
+
     this.store.saveState(state)
     return { breakdown, snapshot }
+  }
+
+  /**
+   * Returns per-category verbatim content sent to the model on a given step.
+   * Falls back gracefully for legacy (pre-v0.1.6) snapshots that have no per-step archive file.
+   */
+  getStepDetail(sessionId: string, turn: number): StepDetail | null {
+    const state = this.getOrCreateSession(sessionId)
+    const snap = state.snapshots.find(s => s.turn === turn)
+    if (!snap) return null
+
+    const saved = this.store.readStepDetail(sessionId, turn)
+    if (saved) return saved
+
+    // Graceful fallback for older sessions recorded before v0.1.6
+    const fallbackSegments: Record<StepSegmentKey, StepSegmentItem[]> = {
+      system: [],
+      pin: [],
+      dialog: [],
+      tool: [],
+      note: [],
+    }
+    if (snap.breakdown.systemTokens > 0) {
+      fallbackSegments.system.push({
+        title: '系统提示词（旧版记录未存档原文）',
+        tokens: snap.breakdown.systemTokens,
+        content: '该步骤记录于 v0.1.6 之前，当时未按步存档完整请求原文。更新后的新对话步骤将展示发给模型的完整系统提示词。',
+      })
+    }
+    if (snap.breakdown.pinTokens > 0 && state.pins.length > 0) {
+      for (const p of state.pins) {
+        fallbackSegments.pin.push({
+          title: p.label,
+          subtitle: `来自第 ${p.round} 步${p.lines ? ` · L${p.lines}` : ''}`,
+          tag: p.id,
+          tokens: p.tokens,
+          content: p.content,
+        })
+      }
+    }
+    if (snap.breakdown.noteTokens + snap.breakdown.usageLineTokens > 0) {
+      for (const ev of state.evictions) {
+        if (ev.evictedAtRound < turn && !ev.compacted) {
+          fallbackSegments.note.push({
+            title: `语义便条 ${ev.id} · ${ev.title}`,
+            subtitle: `第 ${ev.fromRound}–${ev.toRound} 步`,
+            tag: '语义便条',
+            tokens: ev.noteTokens,
+            content: ev.note,
+          })
+        }
+      }
+    }
+    if (snap.breakdown.activeTurnTokens > 0) {
+      fallbackSegments.dialog.push({
+        title: '对话内容（旧版记录未存档原文）',
+        tokens: snap.breakdown.activeTurnTokens,
+        content: '该步骤记录于 v0.1.6 之前，未单独存档每步发给模型的对话消息列表。新跑的对话步骤将逐条展示完整提问与回复。',
+      })
+    }
+    if (snap.breakdown.toolResultTokens + snap.breakdown.retrievedTokens > 0) {
+      fallbackSegments.tool.push({
+        title: '工具输出（旧版记录未存档原文）',
+        tokens: snap.breakdown.toolResultTokens + snap.breakdown.retrievedTokens,
+        content: '该步骤记录于 v0.1.6 之前，未单独存档每步发给模型的工具输出明细。新跑的对话步骤将逐条展示完整工具输出与取回原文。',
+      })
+    }
+
+    return {
+      turn: snap.turn,
+      conversationTurn: snap.conversationTurn,
+      timestamp: snap.timestamp,
+      totalTokens: snap.deskTokens,
+      fallback: true,
+      segments: fallbackSegments,
+    }
+  }
+
+  /** Collects compact step details for self-contained HTML replay export (truncating very large items). */
+  getStepDetailsForReplay(sessionId: string, maxCharsPerItem = 6000): Record<number, StepDetail> {
+    const state = this.getOrCreateSession(sessionId)
+    const out: Record<number, StepDetail> = {}
+    for (const snap of state.snapshots) {
+      const detail = this.getStepDetail(sessionId, snap.turn)
+      if (!detail) continue
+      const trimmed: Record<StepSegmentKey, StepSegmentItem[]> = {
+        system: [],
+        pin: [],
+        dialog: [],
+        tool: [],
+        note: [],
+      }
+      for (const key of ['system', 'pin', 'dialog', 'tool', 'note'] as StepSegmentKey[]) {
+        trimmed[key] = (detail.segments[key] || []).map(item => ({
+          ...item,
+          content:
+            item.content.length > maxCharsPerItem
+              ? `${item.content.slice(0, maxCharsPerItem)}\n\n…（离线回放已截断，完整共 ${item.content.length} 字符）`
+              : item.content,
+        }))
+      }
+      out[snap.turn] = { ...detail, segments: trimmed }
+    }
+    return out
   }
 
   /**

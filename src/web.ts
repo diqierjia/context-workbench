@@ -98,8 +98,26 @@ export async function handleWorkbenchRequest(
   // GET /session/:id/replay.html
   if (method === 'GET' && rest === '/replay.html') {
     const state = engine.getOrCreateSession(sessionId)
-    const html = renderWorkbenchReplayHtml(state, engine.config.contextWindowTokens, engine.computeCostSummary(state))
+    const html = renderWorkbenchReplayHtml(
+      state,
+      engine.config.contextWindowTokens,
+      engine.computeCostSummary(state),
+      engine.getStepDetailsForReplay(sessionId),
+    )
     sendHtml(res, 200, html, `workbench-replay-${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.html`)
+    return
+  }
+
+  // GET /session/:id/step/:turn
+  const stepMatch = /^\/step\/(\d+)$/.exec(rest)
+  if (method === 'GET' && stepMatch) {
+    const turn = Number(stepMatch[1])
+    const detail = engine.getStepDetail(sessionId, turn)
+    if (!detail) {
+      sendJson(res, 404, { ok: false, error: `Step #${turn} detail not found.` })
+      return
+    }
+    sendJson(res, 200, { ok: true, detail })
     return
   }
 

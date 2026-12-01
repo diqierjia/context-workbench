@@ -1,4 +1,4 @@
-import type { SessionCostSummary, WorkbenchSessionState } from './types.js'
+import type { SessionCostSummary, StepDetail, WorkbenchSessionState } from './types.js'
 import { formatTokensK } from './tokens.js'
 
 function escapeHtml(text: string): string {
@@ -24,6 +24,7 @@ export function renderWorkbenchReplayHtml(
   state: WorkbenchSessionState,
   contextWindowTokens: number,
   costSummary?: SessionCostSummary,
+  stepDetails?: Record<number, StepDetail>,
 ): string {
   const safeJson = JSON.stringify({
     sessionId: state.sessionId,
@@ -35,6 +36,7 @@ export function renderWorkbenchReplayHtml(
     rounds: state.rounds,
     snapshots: state.snapshots,
     costSummary: costSummary ?? null,
+    stepDetails: stepDetails ?? {},
   }).replace(/</g, '\\u003c')
 
   const overallHitPct = costSummary ? Math.round((costSummary.overallCacheHitRate || 0) * 100) : 0
@@ -101,10 +103,41 @@ export function renderWorkbenchReplayHtml(
   .divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
   .scrubber { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
   .scrubber input[type=range] { flex: 1; accent-color: #0f766e; }
-  .bar { display: flex; gap: 3px; height: 10px; border-radius: 99px; overflow: hidden; margin-bottom: 12px; background: #f5f4f0; }
-  .seg { height: 100%; border-radius: 99px; min-width: 4px; transition: width 0.25s ease; }
+  .bar { display: flex; height: 14px; border-radius: 6px; overflow: hidden; margin-bottom: 12px; background: #f2f0eb; }
+  .seg { height: 100%; min-width: 8px; cursor: pointer; border-right: 1px solid #ffffff; transition: width 0.25s ease, opacity 0.15s ease, filter 0.15s ease; }
+  .seg:last-child { border-right: none; }
+  .seg:hover { filter: brightness(1.08); }
+  .seg.is-dim { opacity: 0.38; }
   .legend { display: flex; flex-wrap: wrap; gap: 14px 18px; font-size: 12px; color: #57534e; }
+  .seg-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .seg-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 8px;
+    border: 1px solid #e7e5e0; background: #ffffff;
+    font-size: 12px; color: #44403c; cursor: pointer; transition: all 0.15s ease;
+  }
+  .seg-btn:hover { border-color: #c7c2b8; background: #faf9f6; color: #1c1917; }
+  .seg-btn.is-active { border-color: #1c1917; background: #f5f4f0; color: #1c1917; font-weight: 600; }
+  .seg-btn.is-empty { color: #a8a29e; border-color: #f2f0eb; background: #fafaf9; cursor: default; }
+  .swatch { width: 9px; height: 9px; border-radius: 2.5px; display: inline-block; flex-shrink: 0; }
   .dot { width: 8px; height: 8px; border-radius: 99px; display: inline-block; margin-right: 6px; vertical-align: middle; }
+  .detail-drawer { margin-top: 14px; padding: 14px 16px; background: #faf9f6; border: 1px solid #e7e5e0; border-radius: 12px; }
+  .detail-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .detail-title { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; color: #1c1917; }
+  .detail-close { border: none; background: transparent; color: #78716c; font-size: 12px; cursor: pointer; padding: 3px 8px; border-radius: 6px; }
+  .detail-close:hover { background: rgba(28,25,23,0.06); color: #1c1917; }
+  .detail-item { background: #ffffff; border: 1px solid #eceae4; border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .detail-item:last-child { margin-bottom: 0; }
+  .detail-item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; font-size: 12.5px; font-weight: 600; color: #1c1917; }
+  .detail-tag { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; background: #f2f0eb; color: #57534e; font-weight: 500; margin-left: 6px; }
+  .detail-sub { font-size: 11.5px; color: #78716c; font-weight: 400; margin-left: 6px; }
+  .detail-pre {
+    margin: 0; padding: 10px 12px; border-radius: 8px;
+    background: #fafaf9; border: 1px solid #f0eee9;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px; line-height: 1.6; color: #292524;
+    white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto;
+  }
   .cols { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; }
   @media (max-width: 820px) { .cols { grid-template-columns: 1fr; } }
   .note-card { background: #fffdf7; border: 1px solid #f0e8d5; border-radius: 12px; padding: 15px 17px; margin-bottom: 12px; }
@@ -173,7 +206,8 @@ export function renderWorkbenchReplayHtml(
       <input id="turnSlider" type="range" min="0" max="${Math.max(0, state.snapshots.length - 1)}" value="${Math.max(0, state.snapshots.length - 1)}" />
     </div>
     <div class="bar" id="deskBar"></div>
-    <div class="legend" id="deskLegend"></div>
+    <div class="seg-pills" id="deskLegend"></div>
+    <div id="detailDrawerHost"></div>
   </div>
 
   <div class="cols">
@@ -190,14 +224,16 @@ export function renderWorkbenchReplayHtml(
 <script>
 const DATA = ${safeJson};
 const COLORS = [
-  ['systemTokens', '系统提示', '#6366f1'],
-  ['pinTokens', '常驻固定', '#e11d48'],
-  ['activeTurnTokens', '指令回复', '#2563eb'],
-  ['toolResultTokens', '工具结果', '#d97706'],
-  ['noteTokens', '语义便条', '#0d9488'],
-  ['retrievedTokens', '取回原文', '#0284c7'],
-  ['usageLineTokens', '用量行', '#a8a29e'],
+  { key: 'system', name: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
+  { key: 'pin', name: '常驻固定', color: '#e11d48', sum: b => b.pinTokens || 0 },
+  { key: 'dialog', name: '对话内容', color: '#2563eb', sum: b => b.activeTurnTokens || 0 },
+  { key: 'tool', name: '工具输出', color: '#d97706', sum: b => (b.toolResultTokens || 0) + (b.retrievedTokens || 0) },
+  { key: 'note', name: '工作台便条', color: '#059669', sum: b => (b.noteTokens || 0) + (b.usageLineTokens || 0) },
 ];
+let activeSegKey = null;
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 function fmtK(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'K' : String(n); }
 function fmtRmb(n) {
   const v = Number(n || 0);
@@ -276,6 +312,35 @@ function drawCurve(activeIdx) {
   });
 }
 
+function renderDetailDrawer(snap) {
+  const host = document.getElementById('detailDrawerHost');
+  if (!snap || !activeSegKey) { host.innerHTML = ''; return; }
+  const seg = COLORS.find(c => c.key === activeSegKey);
+  if (!seg) { host.innerHTML = ''; return; }
+  const detail = (DATA.stepDetails || {})[snap.turn];
+  const items = (detail && detail.segments && detail.segments[activeSegKey]) ? detail.segments[activeSegKey] : [];
+  const segTok = seg.sum(snap.breakdown || {});
+  const bodyHtml = items.length
+    ? items.map(it =>
+        '<div class="detail-item">' +
+        '<div class="detail-item-head"><span>' + escHtml(it.title) +
+        (it.tag ? '<span class="detail-tag">' + escHtml(it.tag) + '</span>' : '') +
+        (it.subtitle ? '<span class="detail-sub">' + escHtml(it.subtitle) + '</span>' : '') +
+        '</span><span class="detail-sub">' + fmtK(it.tokens || 0) + ' Token</span></div>' +
+        '<pre class="detail-pre">' + escHtml(it.content || '') + '</pre></div>'
+      ).join('')
+    : '<div class="card-sub">本步该分类下无具体内容。</div>';
+  host.innerHTML = '<div class="detail-drawer">' +
+    '<div class="detail-head">' +
+      '<div class="detail-title"><i class="swatch" style="background:' + seg.color + '"></i>第 ' + snap.turn + ' 步 · ' + seg.name + '<span class="detail-sub">' + items.length + ' 条 · ' + fmtK(segTok) + ' Token</span></div>' +
+      '<button type="button" class="detail-close" id="closeDetailBtn">收起</button>' +
+    '</div>' + bodyHtml + '</div>';
+  const closeBtn = document.getElementById('closeDetailBtn');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', () => { activeSegKey = null; renderTurn(Number(slider.value)); });
+  }
+}
+
 function renderTurn(idx) {
   const snap = DATA.snapshots[idx];
   const bar = document.getElementById('deskBar');
@@ -283,21 +348,38 @@ function renderTurn(idx) {
   const title = document.getElementById('turnTitle');
   const meta = document.getElementById('turnMeta');
   drawCurve(idx);
-  if (!snap) { title.textContent = '暂无快照'; bar.innerHTML = ''; legend.innerHTML = ''; return; }
+  if (!snap) { title.textContent = '暂无快照'; bar.innerHTML = ''; legend.innerHTML = ''; document.getElementById('detailDrawerHost').innerHTML = ''; return; }
   const pct = Math.round((snap.breakdown.occupancyRatio || 0) * 100);
   title.textContent = '第 ' + snap.turn + ' 步内容构成';
   const u = snap.usage;
-  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtRmb(u.actualCostCny) + ' / 理论 ' + fmtRmb(u.baselineCostCny) : '') + ' · 拖动滑块或点击折线节点切换';
+  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtRmb(u.actualCostCny) + ' / 理论 ' + fmtRmb(u.baselineCostCny) : '') + ' · 点击任意分类查看原文';
   const denom = Math.max(1, snap.deskTokens);
-  bar.innerHTML = COLORS.map(([k, name, color]) => {
-    const v = snap.breakdown[k] || 0;
-    return v > 0 ? '<div class="seg" title="' + name + '：' + fmtK(v) + '" style="width:' + (v / denom * 100).toFixed(2) + '%;background:' + color + '"></div>' : '';
+  bar.innerHTML = COLORS.map(c => {
+    const v = c.sum(snap.breakdown || {});
+    const dim = activeSegKey && activeSegKey !== c.key ? ' is-dim' : '';
+    return v > 0 ? '<div class="seg' + dim + '" data-seg-key="' + c.key + '" title="' + c.name + '：' + fmtK(v) + '（点击查看详情）" style="width:' + (v / denom * 100).toFixed(2) + '%;background:' + c.color + '"></div>' : '';
   }).join('');
-  legend.innerHTML = COLORS.map(([k, name, color]) => {
-    const v = snap.breakdown[k] || 0;
+  legend.innerHTML = COLORS.map(c => {
+    const v = c.sum(snap.breakdown || {});
     const ratio = Math.round((v / denom) * 100);
-    return '<span><i class="dot" style="background:' + color + '"></i>' + name + ' ' + fmtK(v) + (v > 0 ? ' (' + ratio + '%)' : '') + '</span>';
+    const active = activeSegKey === c.key ? ' is-active' : '';
+    const empty = v <= 0 ? ' is-empty' : '';
+    return '<button type="button" class="seg-btn' + active + empty + '" data-seg-key="' + c.key + '" data-has-val="' + (v > 0 ? '1' : '0') + '">' +
+      '<i class="swatch" style="background:' + c.color + '"></i>' +
+      c.name + ' ' + fmtK(v) + (v > 0 ? ' (' + ratio + '%)' : '') +
+      (v > 0 ? ' <span style="font-size:10px;color:#78716c">' + (active ? '▴' : '▾') + '</span>' : '') +
+    '</button>';
   }).join('');
+  [...bar.querySelectorAll('[data-seg-key]'), ...legend.querySelectorAll('[data-seg-key]')].forEach(el => {
+    el.addEventListener('click', () => {
+      const k = el.getAttribute('data-seg-key');
+      const hasVal = el.getAttribute('data-has-val') !== '0';
+      if (!hasVal && activeSegKey !== k) return;
+      activeSegKey = activeSegKey === k ? null : k;
+      renderTurn(idx);
+    });
+  });
+  renderDetailDrawer(snap);
 }
 const slider = document.getElementById('turnSlider');
 slider.addEventListener('input', () => renderTurn(Number(slider.value)));

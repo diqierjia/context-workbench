@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { WorkbenchSessionState } from './types.js'
+import type { StepDetail, WorkbenchSessionState } from './types.js'
 
 export function sanitizeSessionId(sessionId: string): string {
   const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96)
@@ -31,6 +31,27 @@ export class SidecarArchiveStore {
 
   getStatePath(sessionId: string): string {
     return join(this.getSessionDir(sessionId), 'workbench-state.json')
+  }
+
+  getStepDetailPath(sessionId: string, turn: number): string {
+    const stepsDir = join(this.getSessionDir(sessionId), 'steps')
+    mkdirSync(stepsDir, { recursive: true })
+    return join(stepsDir, `step-${turn}.json`)
+  }
+
+  writeStepDetail(sessionId: string, turn: number, detail: StepDetail): void {
+    const filePath = this.getStepDetailPath(sessionId, turn)
+    this.atomicWrite(filePath, JSON.stringify(detail))
+  }
+
+  readStepDetail(sessionId: string, turn: number): StepDetail | null {
+    const filePath = join(this.getSessionDir(sessionId), 'steps', `step-${turn}.json`)
+    if (!existsSync(filePath)) return null
+    try {
+      return JSON.parse(readFileSync(filePath, 'utf-8')) as StepDetail
+    } catch {
+      return null
+    }
   }
 
   private atomicWrite(filePath: string, content: string): void {

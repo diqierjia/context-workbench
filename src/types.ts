@@ -90,6 +90,26 @@ export interface CompactionPointerState {
   pendingNotice: boolean
 }
 
+export type StepSegmentKey = 'system' | 'pin' | 'dialog' | 'tool' | 'note'
+
+export interface StepSegmentItem {
+  title: string
+  subtitle?: string
+  tag?: string
+  tokens: number
+  content: string
+}
+
+export interface StepDetail {
+  turn: number
+  conversationTurn?: number
+  timestamp: string
+  totalTokens: number
+  /** True when synthesized from legacy state (pre-v0.1.6 snapshot without per-step archive). */
+  fallback?: boolean
+  segments: Record<StepSegmentKey, StepSegmentItem[]>
+}
+
 export interface DeskBreakdown {
   systemTokens: number
   pinTokens: number
