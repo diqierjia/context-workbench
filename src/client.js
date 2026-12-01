@@ -28,17 +28,20 @@ window.__ModuleLoader__.load({
       return String(val)
     }
 
-    function smoothPath(points) {
+    function fmtUsd(n) {
+      const val = Number(n || 0)
+      if (val === 0) return '$0.00'
+      if (val < 0.001) return '$' + val.toFixed(5)
+      if (val < 0.1) return '$' + val.toFixed(4)
+      if (val < 10) return '$' + val.toFixed(3)
+      return '$' + val.toFixed(2)
+    }
+
+    function polylinePath(points) {
       if (points.length === 0) return ''
-      if (points.length === 1) return `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`
-      let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`
-      for (let i = 0; i < points.length - 1; i++) {
-        const [x0, y0] = points[i]
-        const [x1, y1] = points[i + 1]
-        const mx = (x0 + x1) / 2
-        d += ` C ${mx.toFixed(1)} ${y0.toFixed(1)}, ${mx.toFixed(1)} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`
-      }
-      return d
+      return points
+        .map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0].toFixed(1)} ${p[1].toFixed(1)}`)
+        .join(' ')
     }
 
     function ensureStyles() {
@@ -73,14 +76,14 @@ window.__ModuleLoader__.load({
         .cw-btn-dark { background: #1c1917; color: #faf9f6; border-color: #1c1917; }
         .cw-btn-dark:hover { background: #292524; color: #ffffff; }
         .cw-metrics {
-          display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px;
-          margin-bottom: 24px;
+          display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px 22px;
+          margin-bottom: 14px;
         }
         @media (max-width: 760px) { .cw-metrics { grid-template-columns: repeat(2, 1fr); } }
         .cw-metric { padding: 4px 0; }
         .cw-metric-k { font-size: 12px; color: #78716c; }
         .cw-metric-v {
-          font-size: 28px; font-weight: 600; letter-spacing: -0.03em; color: #1c1917;
+          font-size: 26px; font-weight: 600; letter-spacing: -0.03em; color: #1c1917;
           margin-top: 2px; line-height: 1.2; font-variant-numeric: tabular-nums;
         }
         .cw-metric-s { font-size: 12px; color: #78716c; margin-top: 3px; }
@@ -88,6 +91,14 @@ window.__ModuleLoader__.load({
           display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px;
           font-size: 11.5px; font-weight: 500; background: #ecfdf5; color: #047857;
           vertical-align: 3px;
+        }
+        .cw-warn-chip {
+          display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px;
+          font-size: 11.5px; font-weight: 500; background: #fef3c7; color: #92400e;
+          vertical-align: 3px;
+        }
+        .cw-cost-note {
+          font-size: 11.5px; color: #a8a29e; margin-bottom: 20px; line-height: 1.5;
         }
         .cw-card {
           background: #ffffff;
@@ -175,8 +186,8 @@ window.__ModuleLoader__.load({
 
       const deskCoords = snapshots.map((s, i) => [xOf(i), yOf(s.deskTokens || 0)])
       const rawCoords = snapshots.map((s, i) => [xOf(i), yOf(s.rawTokens || 0)])
-      const deskPath = smoothPath(deskCoords)
-      const rawPath = smoothPath(rawCoords)
+      const deskPath = polylinePath(deskCoords)
+      const rawPath = polylinePath(rawCoords)
       const areaPath = snapshots.length > 1
         ? `${deskPath} L ${deskCoords[deskCoords.length - 1][0].toFixed(1)} ${(padT + plotH).toFixed(1)} L ${deskCoords[0][0].toFixed(1)} ${(padT + plotH).toFixed(1)} Z`
         : ''
@@ -323,15 +334,24 @@ window.__ModuleLoader__.load({
       if (!data) return h('div', { className: 'cw-page' }, '正在加载上下文信息…')
 
       const state = data.state
+      const costSummary = data.costSummary || null
       const snaps = state.snapshots || []
       const activeIdx = selectedTurnIdx == null ? Math.max(0, snaps.length - 1) : Math.min(selectedTurnIdx, Math.max(0, snaps.length - 1))
       const activeSnap = snaps[activeIdx]
+      const activeUsage = activeSnap?.usage || null
       const breakdown = activeSnap?.breakdown
       const deskTokens = activeSnap?.deskTokens || 0
       const rawTokens = activeSnap?.rawTokens || 0
       const pct = Math.round(((breakdown?.occupancyRatio || 0) * 100))
       const savedRatio = rawTokens > 0 ? Math.round(((rawTokens - deskTokens) / rawTokens) * 100) : 0
       const replayUrl = `${API_BASE}/session/${encodeURIComponent(sessionId)}/replay.html`
+
+      const overallHitPct = costSummary ? Math.round((costSummary.overallCacheHitRate || 0) * 100) : 0
+      const stepHitPct = activeUsage ? Math.round((activeUsage.cacheHitRate || 0) * 100) : null
+      const actualCost = costSummary?.actualTotalCostUsd || 0
+      const baselineCost = costSummary?.baselineTotalCostUsd || 0
+      const costDiff = baselineCost - actualCost
+      const costDiffPct = baselineCost > 0 ? Math.round((Math.abs(costDiff) / baselineCost) * 100) : 0
 
       return h('div', { className: 'cw-page', 'data-context-workbench': 'true' },
         h('div', { className: 'cw-wrap' },
@@ -361,16 +381,51 @@ window.__ModuleLoader__.load({
               h('div', { className: 'cw-metric-s' }, '不整理时的长度'),
             ),
             h('div', { className: 'cw-metric' },
-              h('div', { className: 'cw-metric-k' }, '累计收走'),
+              h('div', { className: 'cw-metric-k' }, '累计收走 / 固定取回'),
               h('div', { className: 'cw-metric-v' }, `${state.stats.evictCount} 次`),
-              h('div', { className: 'cw-metric-s' }, `共释放 ${fmtK(state.stats.evictTokensSaved)} Token`),
+              h('div', { className: 'cw-metric-s' }, `释放 ${fmtK(state.stats.evictTokensSaved)} · ${state.pins.length} 固定 · ${state.stats.retrieveCount} 取回`),
             ),
             h('div', { className: 'cw-metric' },
-              h('div', { className: 'cw-metric-k' }, '常驻固定 / 取回'),
-              h('div', { className: 'cw-metric-v' }, `${state.pins.length} · ${state.stats.retrieveCount}`),
-              h('div', { className: 'cw-metric-s' }, '条固定 · 次取回原文'),
+              h('div', { className: 'cw-metric-k' }, '缓存命中率'),
+              h('div', { className: 'cw-metric-v' }, `${overallHitPct}%`),
+              h('div', { className: 'cw-metric-s' },
+                costSummary && costSummary.totalPromptTokens > 0
+                  ? `命中 ${fmtK(costSummary.totalCacheReadTokens)} / ${fmtK(costSummary.totalPromptTokens)}${stepHitPct !== null ? ` · 本步 ${stepHitPct}%` : ''}`
+                  : '暂无输入统计',
+              ),
+            ),
+            h('div', { className: 'cw-metric' },
+              h('div', { className: 'cw-metric-k' }, '实际累计花费'),
+              h('div', { className: 'cw-metric-v' }, fmtUsd(actualCost)),
+              h('div', { className: 'cw-metric-s' },
+                activeUsage
+                  ? `本步 ${fmtUsd(activeUsage.actualCostUsd)} · ${costSummary?.pricingLabel || '估算'}`
+                  : (costSummary?.pricingLabel || '估算'),
+              ),
+            ),
+            h('div', { className: 'cw-metric' },
+              h('div', { className: 'cw-metric-k' }, '不用工作台理论花费'),
+              h('div', { className: 'cw-metric-v' },
+                fmtUsd(baselineCost),
+                costDiffPct > 0
+                  ? h('span', { className: costDiff >= 0 ? 'cw-save-chip' : 'cw-warn-chip' },
+                      costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`,
+                    )
+                  : null,
+              ),
+              h('div', { className: 'cw-metric-s' },
+                activeUsage
+                  ? `本步理论 ${fmtUsd(activeUsage.baselineCostUsd)} · 纯累加保前缀缓存`
+                  : '按纯累加保前缀缓存推算',
+              ),
             ),
           ),
+
+          costSummary
+            ? h('div', { className: 'cw-cost-note' },
+                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 $${costSummary.inputPerMillion} / 缓存读 $${costSummary.cacheReadPerMillion} / 输出 $${costSummary.outputPerMillion}（每百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
+              )
+            : null,
 
           h('div', { className: 'cw-card' },
             h('div', { className: 'cw-card-head' },
@@ -390,7 +445,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cw-divider' }),
             h('div', { className: 'cw-card-head', style: { marginBottom: '10px' } },
               h('span', { className: 'cw-card-title', style: { fontSize: '13.5px' } }, activeSnap ? `第 ${activeSnap.turn} 步内容构成` : '内容构成'),
-              h('span', { className: 'cw-card-sub' }, `点击曲线节点切换步骤 · 合计 ${fmtK(deskTokens)} Token`),
+              h('span', { className: 'cw-card-sub' },
+                `点击折线节点切换步骤 · 合计 ${fmtK(deskTokens)} Token${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtUsd(activeUsage.actualCostUsd)} / 理论 ${fmtUsd(activeUsage.baselineCostUsd)}` : ''}`,
+              ),
             ),
             h('div', { className: 'cw-bar' },
               breakdown && deskTokens > 0

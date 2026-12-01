@@ -104,6 +104,27 @@ export interface DeskBreakdown {
   occupancyRatio: number
 }
 
+export interface StepUsageMetrics {
+  model?: string
+  provider?: string
+  pricingLabel: string
+  inputPerMillion: number
+  cacheReadPerMillion: number
+  cacheWritePerMillion: number
+  outputPerMillion: number
+  uncachedInputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  totalPromptTokens: number
+  cacheHitRate: number
+  actualCostUsd: number
+  baselinePromptTokens: number
+  baselineCacheReadTokens: number
+  baselineCostUsd: number
+  source: 'api' | 'estimated'
+}
+
 export interface TurnSnapshot {
   /** Monotonic step / model-call index (1, 2, 3, ...). */
   turn: number
@@ -116,10 +137,32 @@ export interface TurnSnapshot {
   pinCount: number
   cacheLikelyExpired: boolean
   breakdown: DeskBreakdown
+  usage?: StepUsageMetrics
   action?: {
     kind: 'evict' | 'pin' | 'unpin' | 'retrieve' | 'compact' | 'turn'
     summary: string
   }
+}
+
+export interface SessionCostSummary {
+  model?: string
+  pricingLabel: string
+  inputPerMillion: number
+  cacheReadPerMillion: number
+  cacheWritePerMillion: number
+  outputPerMillion: number
+  totalPromptTokens: number
+  totalCacheReadTokens: number
+  totalCacheWriteTokens: number
+  totalUncachedInputTokens: number
+  totalOutputTokens: number
+  overallCacheHitRate: number
+  actualTotalCostUsd: number
+  baselineTotalCostUsd: number
+  savedCostUsd: number
+  savedCostRatio: number
+  apiMeasuredSteps: number
+  totalSteps: number
 }
 
 export interface WorkbenchSessionState {

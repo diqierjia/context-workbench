@@ -1,4 +1,4 @@
-import type { WorkbenchSessionState } from './types.js'
+import type { SessionCostSummary, WorkbenchSessionState } from './types.js'
 import { formatTokensK } from './tokens.js'
 
 function escapeHtml(text: string): string {
@@ -10,10 +10,22 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;')
 }
 
+function formatUsd(val: number): string {
+  if (!Number.isFinite(val) || val === 0) return '$0.00'
+  if (val < 0.001) return `$${val.toFixed(5)}`
+  if (val < 0.1) return `$${val.toFixed(4)}`
+  if (val < 10) return `$${val.toFixed(3)}`
+  return `$${val.toFixed(2)}`
+}
+
 /**
- * 生成自包含单文件中文 HTML 会话回放页（v4 浅色纸感编辑风，信息优先）。
+ * 生成自包含单文件中文 HTML 会话回放页（v4 浅色纸感编辑风，直线折线 + 缓存与花费对比）。
  */
-export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextWindowTokens: number): string {
+export function renderWorkbenchReplayHtml(
+  state: WorkbenchSessionState,
+  contextWindowTokens: number,
+  costSummary?: SessionCostSummary,
+): string {
   const safeJson = JSON.stringify({
     sessionId: state.sessionId,
     contextWindowTokens,
@@ -23,6 +35,7 @@ export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextW
     pins: state.pins,
     rounds: state.rounds,
     snapshots: state.snapshots,
+    costSummary: costSummary ?? null,
   }).replace(/</g, '\\u003c')
 
   const latest = state.snapshots[state.snapshots.length - 1]
@@ -30,6 +43,12 @@ export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextW
   const latestRaw = latest?.rawTokens ?? 0
   const latestPct = latest ? Math.round((latest.breakdown.occupancyRatio || 0) * 100) : 0
   const savedRatio = latestRaw > 0 ? Math.round(((latestRaw - latestDesk) / latestRaw) * 100) : 0
+
+  const overallHitPct = costSummary ? Math.round((costSummary.overallCacheHitRate || 0) * 100) : 0
+  const actualCost = costSummary?.actualTotalCostUsd ?? 0
+  const baselineCost = costSummary?.baselineTotalCostUsd ?? 0
+  const costDiff = baselineCost - actualCost
+  const costDiffPct = baselineCost > 0 ? Math.round((Math.abs(costDiff) / baselineCost) * 100) : 0
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -61,11 +80,11 @@ export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextW
     font-size: 12px; padding: 5px 12px; border-radius: 999px;
     background: #ffffff; border: 1px solid #e7e5e0; color: #57534e;
   }
-  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; margin-bottom: 24px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px 22px; margin-bottom: 14px; }
   @media (max-width: 760px) { .metrics { grid-template-columns: repeat(2, 1fr); } }
   .metric-k { font-size: 12px; color: #78716c; }
   .metric-v {
-    font-size: 28px; font-weight: 600; letter-spacing: -0.03em; color: #1c1917;
+    font-size: 26px; font-weight: 600; letter-spacing: -0.03em; color: #1c1917;
     margin-top: 2px; line-height: 1.2; font-variant-numeric: tabular-nums;
   }
   .metric-s { font-size: 12px; color: #78716c; margin-top: 3px; }
@@ -73,6 +92,11 @@ export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextW
     display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px;
     font-size: 11.5px; font-weight: 500; background: #ecfdf5; color: #047857; vertical-align: 3px;
   }
+  .warn-chip {
+    display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 500; background: #fef3c7; color: #92400e; vertical-align: 3px;
+  }
+  .cost-note { font-size: 11.5px; color: #a8a29e; margin-bottom: 20px; line-height: 1.5; }
   .card {
     background: #ffffff; border: 1px solid #eceae4; border-radius: 16px;
     padding: 22px 26px; margin-bottom: 20px; box-shadow: 0 1px 2px rgba(28,25,23,0.03);
@@ -129,16 +153,27 @@ export function renderWorkbenchReplayHtml(state: WorkbenchSessionState, contextW
       <div class="metric-s">不整理时的长度</div>
     </div>
     <div>
-      <div class="metric-k">累计收走</div>
+      <div class="metric-k">累计收走 / 固定取回</div>
       <div class="metric-v">${state.stats.evictCount} 次</div>
-      <div class="metric-s">共释放 ${formatTokensK(state.stats.evictTokensSaved)} Token</div>
+      <div class="metric-s">释放 ${formatTokensK(state.stats.evictTokensSaved)} · ${state.pins.length} 固定 · ${state.stats.retrieveCount} 取回</div>
     </div>
     <div>
-      <div class="metric-k">常驻固定 / 取回</div>
-      <div class="metric-v">${state.pins.length} · ${state.stats.retrieveCount}</div>
-      <div class="metric-s">条固定 · 次取回原文</div>
+      <div class="metric-k">缓存命中率</div>
+      <div class="metric-v">${overallHitPct}%</div>
+      <div class="metric-s">${costSummary && costSummary.totalPromptTokens > 0 ? `命中 ${formatTokensK(costSummary.totalCacheReadTokens)} / ${formatTokensK(costSummary.totalPromptTokens)}` : '暂无输入统计'}</div>
+    </div>
+    <div>
+      <div class="metric-k">实际累计花费</div>
+      <div class="metric-v">${formatUsd(actualCost)}</div>
+      <div class="metric-s">${escapeHtml(costSummary?.pricingLabel || '估算')}</div>
+    </div>
+    <div>
+      <div class="metric-k">不用工作台理论花费</div>
+      <div class="metric-v">${formatUsd(baselineCost)}${costDiffPct > 0 ? `<span class="${costDiff >= 0 ? 'save-chip' : 'warn-chip'}">${costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`}</span>` : ''}</div>
+      <div class="metric-s">按纯累加保前缀缓存推算</div>
     </div>
   </div>
+  ${costSummary ? `<div class="cost-note">计费口径（${costSummary.model ? `${escapeHtml(costSummary.model)} · ` : ''}${escapeHtml(costSummary.pricingLabel)}）：输入 $${costSummary.inputPerMillion} / 缓存读 $${costSummary.cacheReadPerMillion} / 输出 $${costSummary.outputPerMillion}（每百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量。</div>` : ''}
 
   <div class="card">
     <div class="card-head">
@@ -186,14 +221,17 @@ const COLORS = [
   ['usageLineTokens', '用量行', '#a8a29e'],
 ];
 function fmtK(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'K' : String(n); }
-function smoothPath(pts) {
+function fmtUsd(n) {
+  const v = Number(n || 0);
+  if (v === 0) return '$0.00';
+  if (v < 0.001) return '$' + v.toFixed(5);
+  if (v < 0.1) return '$' + v.toFixed(4);
+  if (v < 10) return '$' + v.toFixed(3);
+  return '$' + v.toFixed(2);
+}
+function polylinePath(pts) {
   if (!pts.length) return '';
-  let d = 'M ' + pts[0][0].toFixed(1) + ' ' + pts[0][1].toFixed(1);
-  for (let i = 0; i < pts.length - 1; i++) {
-    const [x0, y0] = pts[i], [x1, y1] = pts[i + 1], mx = (x0 + x1) / 2;
-    d += ' C ' + mx.toFixed(1) + ' ' + y0.toFixed(1) + ', ' + mx.toFixed(1) + ' ' + y1.toFixed(1) + ', ' + x1.toFixed(1) + ' ' + y1.toFixed(1);
-  }
-  return d;
+  return pts.map((p, i) => (i === 0 ? 'M ' : 'L ') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
 }
 
 function drawCurve(activeIdx) {
@@ -208,7 +246,7 @@ function drawCurve(activeIdx) {
   const yOf = v => padT + plotH - (Math.min(v, yMax) / yMax) * plotH;
   const deskPts = snaps.map((s, i) => [xOf(i), yOf(s.deskTokens || 0)]);
   const rawPts = snaps.map((s, i) => [xOf(i), yOf(s.rawTokens || 0)]);
-  const deskD = smoothPath(deskPts), rawD = smoothPath(rawPts);
+  const deskD = polylinePath(deskPts), rawD = polylinePath(rawPts);
 
   let out = '<defs><linearGradient id="pFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0f766e" stop-opacity="0.13"/><stop offset="100%" stop-color="#0f766e" stop-opacity="0.01"/></linearGradient></defs>';
   [0, 0.33, 0.66, 1].forEach(r => {
@@ -271,7 +309,8 @@ function renderTurn(idx) {
   if (!snap) { title.textContent = '暂无快照'; bar.innerHTML = ''; legend.innerHTML = ''; return; }
   const pct = Math.round((snap.breakdown.occupancyRatio || 0) * 100);
   title.textContent = '第 ' + snap.turn + ' 步内容构成';
-  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%) · 拖动滑块或点击曲线节点切换';
+  const u = snap.usage;
+  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtUsd(u.actualCostUsd) + ' / 理论 ' + fmtUsd(u.baselineCostUsd) : '') + ' · 拖动滑块或点击折线节点切换';
   const denom = Math.max(1, snap.deskTokens);
   bar.innerHTML = COLORS.map(([k, name, color]) => {
     const v = snap.breakdown[k] || 0;

@@ -89,6 +89,7 @@ export async function handleWorkbenchRequest(
       contextWindowTokens: engine.config.contextWindowTokens,
       warnThresholdRatio: engine.config.warnThresholdRatio,
       largestRounds: engine.getLargestActiveRounds(state, 5),
+      costSummary: engine.computeCostSummary(state),
       state,
     })
     return
@@ -97,7 +98,7 @@ export async function handleWorkbenchRequest(
   // GET /session/:id/replay.html
   if (method === 'GET' && rest === '/replay.html') {
     const state = engine.getOrCreateSession(sessionId)
-    const html = renderWorkbenchReplayHtml(state, engine.config.contextWindowTokens)
+    const html = renderWorkbenchReplayHtml(state, engine.config.contextWindowTokens, engine.computeCostSummary(state))
     sendHtml(res, 200, html, `workbench-replay-${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.html`)
     return
   }

@@ -102,6 +102,7 @@ export function apply(ctx: DshContextLike, rawConfig?: Partial<WorkbenchConfig>)
     )
 
     // 6. Read-only llm/stream observer (respects DSH deep-frozen options & zero-arg next())
+    // Captures final chunk.usage for exact cache-hit and cost tracking without mutating options.
     disposers.push(
       ctx.on(
         'llm/stream',
@@ -109,10 +110,23 @@ export function apply(ctx: DshContextLike, rawConfig?: Partial<WorkbenchConfig>)
           options: DshGenerateOptions,
           next: () => AsyncIterable<DshStreamChunk>,
         ) {
+          let observedTurn: number | undefined
+          let sid: string | undefined
           if (!options?.purpose) {
-            engine.observeLlmCall(options)
+            sid = options.sessionId || options.session?.id || engine.getActiveSessionId()
+            const { snapshot } = engine.observeLlmCall(options, sid)
+            observedTurn = snapshot.turn
           }
-          yield* next()
+          let latestUsage: Record<string, unknown> | undefined
+          for await (const chunk of next()) {
+            if (chunk && typeof chunk === 'object' && chunk.usage && typeof chunk.usage === 'object') {
+              latestUsage = chunk.usage as Record<string, unknown>
+            }
+            yield chunk
+          }
+          if (!options?.purpose && sid && latestUsage) {
+            engine.recordLlmUsage(sid, latestUsage, options.model, options.provider, observedTurn)
+          }
         },
       ),
     )

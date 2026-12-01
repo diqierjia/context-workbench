@@ -1,11 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { apply, createWorkbenchUserMessage } from '../src/index.js'
+import {
+  computeBaselineStepCostUsd,
+  computeUsageCostUsd,
+  normalizeRawUsage,
+  resolveModelPricing,
+} from '../src/pricing.js'
 import type {
   DshContextLike,
   DshGenerateOptions,
@@ -295,15 +302,26 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.match(asm2.sections[0].text, /Benchmark header/)
   assert.ok(!asm2.sections[0].text.includes('[Workbench Status]'), 'no dynamic status counts in system prompt')
 
-  // Deep-frozen llm/stream observer records real breakdown without mutating options or shifting round IDs
+  // Deep-frozen llm/stream observer records real breakdown + API usage without mutating options or shifting round IDs
   const frozenOptions: DshGenerateOptions = deepFreeze({
     sessionId: 'demo-sess',
+    model: 'deepseek-v4.1-flash-1017',
+    provider: 'deepseek',
     messages: session.deriveMessages(),
   })
   let zeroArgs = false
   for await (const _chunk of streamHooks[0](frozenOptions, async function* (...nextArgs: unknown[]) {
     zeroArgs = nextArgs.length === 0
     yield { type: 'text', delta: 'ok' }
+    yield {
+      type: 'finish',
+      usage: {
+        inputTokens: 400,
+        cacheReadTokens: 1_200,
+        cacheWriteTokens: 0,
+        outputTokens: 150,
+      },
+    }
   })) {
     // consume
   }
@@ -360,12 +378,26 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.equal(parsed.state.evictions[0].surfaceApplied, true)
   assert.equal(parsed.state.evictions[0].compacted, true)
   assert.equal(parsed.state.stats.compactCount, 1)
+  assert.ok(parsed.costSummary, 'session API should include costSummary')
+  assert.equal(parsed.costSummary.pricingLabel, 'DeepSeek')
+  assert.equal(parsed.costSummary.apiMeasuredSteps, 1)
+  assert.equal(parsed.costSummary.totalPromptTokens, 1_600)
+  assert.equal(parsed.costSummary.totalCacheReadTokens, 1_200)
+  assert.ok(Math.abs(parsed.costSummary.overallCacheHitRate - 0.75) < 1e-6)
+  assert.ok(parsed.costSummary.actualTotalCostUsd > 0)
+  assert.ok(parsed.costSummary.baselineTotalCostUsd >= parsed.costSummary.actualTotalCostUsd)
 
   const resReplay = createMockRes()
   await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/replay.html'), resReplay)
   assert.equal(resReplay.statusCode, 200)
-  assert.match(resReplay.getBody(), /上下文工作台 · 会话回放/)
-  assert.match(resReplay.getBody(), /轮次分割（竖虚线）/)
+  const replayHtml = resReplay.getBody()
+  assert.match(replayHtml, /上下文工作台 · 会话回放/)
+  assert.match(replayHtml, /轮次分割（竖虚线）/)
+  assert.match(replayHtml, /缓存命中率/)
+  assert.match(replayHtml, /实际累计花费/)
+  assert.match(replayHtml, /不用工作台理论花费/)
+  assert.match(replayHtml, /function polylinePath/)
+  assert.ok(!replayHtml.includes('smoothPath'), 'replay chart must use straight polylines, not Bezier curves')
   assert.equal(parsed.state.snapshots[0].conversationTurn, 1)
 
   const resRestore = createMockRes()
@@ -409,4 +441,63 @@ test('registerWorkbenchRoutes supports deferred Cordis ctx.inject(["webServer"])
   assert.equal(routes.length, 1)
   assert.equal(routes[0].path, '/api/context-workbench')
   dispose()
+})
+
+test('pricing helpers compute exact cache hit rate, actual cost, counterfactual baseline cost, and client uses straight polyline', () => {
+  const dsPricing = resolveModelPricing('deepseek-v4.1-flash-1017')
+  assert.equal(dsPricing.label, 'DeepSeek')
+  assert.equal(dsPricing.inputPerMillion, 0.28)
+  assert.equal(dsPricing.cacheReadPerMillion, 0.028)
+
+  const opus5Pricing = resolveModelPricing('claude-opus-5-5')
+  assert.equal(opus5Pricing.inputPerMillion, 4.0)
+  assert.equal(opus5Pricing.cacheReadPerMillion, 0.2)
+  assert.equal(opus5Pricing.cacheWritePerMillion, 5.0)
+  assert.equal(opus5Pricing.outputPerMillion, 20.0)
+
+  // DSH canonical TokenUsage: inputTokens is uncached input
+  const dshUsage = normalizeRawUsage({
+    inputTokens: 20_000,
+    cacheReadTokens: 80_000,
+    cacheWriteTokens: 0,
+    outputTokens: 1_000,
+  })!
+  assert.equal(dshUsage.totalPromptTokens, 100_000)
+  assert.ok(Math.abs(dshUsage.cacheHitRate - 0.8) < 1e-9)
+  const expectedActual = (20_000 * 0.28 + 80_000 * 0.028 + 1_000 * 0.42) / 1_000_000
+  assert.ok(Math.abs(computeUsageCostUsd(dshUsage, dsPricing) - expectedActual) < 1e-12)
+
+  // OpenAI snake_case prompt_tokens includes cached_tokens
+  const oaUsage = normalizeRawUsage({
+    prompt_tokens: 10_000,
+    cached_tokens: 7_500,
+    completion_tokens: 500,
+  })!
+  assert.equal(oaUsage.uncachedInputTokens, 2_500)
+  assert.equal(oaUsage.cacheReadTokens, 7_500)
+  assert.equal(oaUsage.totalPromptTokens, 10_000)
+  assert.ok(Math.abs(oaUsage.cacheHitRate - 0.75) < 1e-9)
+
+  // Counterfactual baseline: continuous step hits full previous prompt in cache, pays uncached only for delta
+  const baseStep = computeBaselineStepCostUsd({
+    baselinePromptTokens: 150_000,
+    prevBaselinePromptTokens: 120_000,
+    outputTokens: 1_000,
+    cacheLikelyExpired: false,
+    isFirstStep: false,
+    pricing: dsPricing,
+    actualUsedCacheWrite: false,
+  })
+  assert.equal(baseStep.baselineCacheReadTokens, 120_000)
+  assert.equal(baseStep.baselineUncachedTokens, 30_000)
+  const expectedBase = (120_000 * 0.028 + 30_000 * 0.28 + 1_000 * 0.42) / 1_000_000
+  assert.ok(Math.abs(baseStep.baselineCostUsd - expectedBase) < 1e-12)
+
+  // Client bundle uses straight polylines and displays cache-hit & cost comparison labels
+  const clientSrc = readFileSync(new URL('../../src/client.js', import.meta.url), 'utf8')
+  assert.match(clientSrc, /function polylinePath/)
+  assert.ok(!clientSrc.includes('smoothPath'), 'client.js must not use Bezier smoothPath')
+  assert.match(clientSrc, /缓存命中率/)
+  assert.match(clientSrc, /实际累计花费/)
+  assert.match(clientSrc, /不用工作台理论花费/)
 })

@@ -48,6 +48,11 @@ export interface DshGenerateOptions {
 export interface DshStreamChunk {
   type?: string
   usage?: {
+    inputTokens?: number
+    outputTokens?: number
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+    totalTokens?: number
     input_tokens?: number
     output_tokens?: number
     cache_read_input_tokens?: number

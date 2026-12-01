@@ -10,6 +10,13 @@ import type {
   DshUserMessage,
 } from './dsh-types.js'
 import { SidecarArchiveStore } from './archive.js'
+import {
+  computeBaselineStepCostUsd,
+  computeUsageCostUsd,
+  normalizeRawUsage,
+  resolveModelPricing,
+  type NormalizedUsage,
+} from './pricing.js'
 import { estimateMessageTokens, estimateTokens, extractMessageText, formatTokensK } from './tokens.js'
 import {
   DEFAULT_CONFIG,
@@ -17,6 +24,8 @@ import {
   type EvictNote,
   type PinBlock,
   type RoundRecord,
+  type SessionCostSummary,
+  type StepUsageMetrics,
   type TurnSnapshot,
   type WorkbenchConfig,
   type WorkbenchSessionState,
@@ -339,6 +348,7 @@ export class WorkbenchEngine {
   private readonly sessions = new Map<string, WorkbenchSessionState>()
   private readonly liveSessions = new Map<string, DshSessionLike>()
   private readonly trackers = new Map<string, SessionTracker>()
+  private readonly routedModels = new Map<string, { model?: string; provider?: string }>()
   private activeSessionId = 'default'
 
   constructor(partialConfig: Partial<WorkbenchConfig> = {}) {
@@ -480,6 +490,15 @@ export class WorkbenchEngine {
       state.lastTrackedSeq = event.seq
     }
 
+    if (event.type === 'request/context') {
+      const model = typeof event.data?.model === 'string' ? event.data.model : undefined
+      const provider = typeof event.data?.provider === 'string' ? event.data.provider : undefined
+      if (model || provider) {
+        this.routedModels.set(sessionId, { model, provider })
+      }
+      return
+    }
+
     if (event.type === 'turn/start') {
       const t = Number(event.data?.turn)
       tracker.currentTurn = Number.isFinite(t) && t > 0 ? t : tracker.currentTurn + 1
@@ -553,6 +572,31 @@ export class WorkbenchEngine {
       })
       tracker.roundMessages.set(nextRound, msgs)
       this.persistRoundFromTracker(sessionId, nextRound, tracker)
+
+      // Capture canonical DSH assistant/message usage & routed model if present
+      const rawUsage = (event.data as { usage?: Record<string, unknown> } | undefined)?.usage
+      const msgSource = (msg?.source as { model?: string; provider?: string } | undefined)
+      if (msgSource?.model || msgSource?.provider) {
+        this.routedModels.set(sessionId, {
+          model: msgSource.model ?? this.routedModels.get(sessionId)?.model,
+          provider: msgSource.provider ?? this.routedModels.get(sessionId)?.provider,
+        })
+      }
+      if (rawUsage && typeof rawUsage === 'object') {
+        // Match snapshot by step index when available (supports backfilling historical sessions on replay),
+        // falling back to the latest snapshot if it has not yet received API usage from llm/stream.
+        const byStep = state.snapshots.find(s => s.turn === nextRound)
+        if (byStep) {
+          if (!byStep.usage || byStep.usage.source !== 'api') {
+            this.recordLlmUsage(sessionId, rawUsage, msgSource?.model, msgSource?.provider, byStep.turn)
+          }
+        } else {
+          const latest = state.snapshots[state.snapshots.length - 1]
+          if (latest && (!latest.usage || latest.usage.source !== 'api')) {
+            this.recordLlmUsage(sessionId, rawUsage, msgSource?.model, msgSource?.provider, latest.turn)
+          }
+        }
+      }
       return
     }
 
@@ -1344,6 +1388,63 @@ export class WorkbenchEngine {
       conversationTurn = Math.max(1, humanUsers)
     }
 
+    const routed = this.routedModels.get(sessionId)
+    const model = options.model || routed?.model
+    const provider = options.provider || routed?.provider
+    if (model || provider) {
+      this.routedModels.set(sessionId, { model, provider })
+    }
+
+    const prevSnap = state.snapshots[state.snapshots.length - 1]
+    const prevBaselinePrompt = prevSnap?.usage?.baselinePromptTokens ?? prevSnap?.rawTokens ?? 0
+    const isFirstStep = state.snapshots.length === 0
+    const pricing = resolveModelPricing(model)
+    const estCacheRead =
+      !isFirstStep && !cacheLikelyExpired && prevSnap
+        ? Math.min(totalDeskTokens, prevSnap.deskTokens)
+        : 0
+    const estUncached = Math.max(0, totalDeskTokens - estCacheRead)
+    const estUsage: NormalizedUsage = {
+      uncachedInputTokens: estUncached,
+      cacheReadTokens: estCacheRead,
+      cacheWriteTokens: 0,
+      outputTokens: 0,
+      totalPromptTokens: totalDeskTokens,
+      cacheHitRate: totalDeskTokens > 0 ? estCacheRead / totalDeskTokens : 0,
+      source: 'estimated',
+    }
+    const baselinePromptTokens = Math.max(prevBaselinePrompt, rawUnprojectedTokens)
+    const baselineCalc = computeBaselineStepCostUsd({
+      baselinePromptTokens,
+      prevBaselinePromptTokens: prevBaselinePrompt,
+      outputTokens: 0,
+      cacheLikelyExpired,
+      isFirstStep,
+      pricing,
+      actualUsedCacheWrite: false,
+    })
+
+    const stepUsage: StepUsageMetrics = {
+      model,
+      provider,
+      pricingLabel: pricing.label,
+      inputPerMillion: pricing.inputPerMillion,
+      cacheReadPerMillion: pricing.cacheReadPerMillion,
+      cacheWritePerMillion: pricing.cacheWritePerMillion,
+      outputPerMillion: pricing.outputPerMillion,
+      uncachedInputTokens: estUsage.uncachedInputTokens,
+      cacheReadTokens: estUsage.cacheReadTokens,
+      cacheWriteTokens: estUsage.cacheWriteTokens,
+      outputTokens: estUsage.outputTokens,
+      totalPromptTokens: estUsage.totalPromptTokens,
+      cacheHitRate: estUsage.cacheHitRate,
+      actualCostUsd: computeUsageCostUsd(estUsage, pricing),
+      baselinePromptTokens,
+      baselineCacheReadTokens: baselineCalc.baselineCacheReadTokens,
+      baselineCostUsd: baselineCalc.baselineCostUsd,
+      source: 'estimated',
+    }
+
     const snapshot: TurnSnapshot = {
       turn: state.stats.totalModelCalls,
       conversationTurn,
@@ -1354,6 +1455,7 @@ export class WorkbenchEngine {
       pinCount: state.pins.length,
       cacheLikelyExpired,
       breakdown,
+      usage: stepUsage,
       action: { kind: 'turn', summary: `Step ${state.stats.totalModelCalls} (${formatTokensK(totalDeskTokens)} desk)` },
     }
     state.snapshots.push(snapshot)
@@ -1363,6 +1465,179 @@ export class WorkbenchEngine {
 
     this.store.saveState(state)
     return { breakdown, snapshot }
+  }
+
+  /**
+   * Attaches real API usage (uncached input, cache read, cache write, output) to the matching
+   * TurnSnapshot and computes both actual step cost and counterfactual no-workbench baseline cost.
+   */
+  recordLlmUsage(
+    sessionId: string,
+    rawUsage: Record<string, unknown> | undefined,
+    model?: string,
+    provider?: string,
+    targetTurn?: number,
+  ): StepUsageMetrics | null {
+    const normalized = normalizeRawUsage(rawUsage)
+    if (!normalized) return null
+
+    const state = this.getOrCreateSession(sessionId)
+    if (state.snapshots.length === 0) return null
+
+    const idx =
+      targetTurn !== undefined
+        ? state.snapshots.findIndex(s => s.turn === targetTurn)
+        : state.snapshots.length - 1
+    if (idx < 0) return null
+
+    const snap = state.snapshots[idx]
+    const prevSnap = idx > 0 ? state.snapshots[idx - 1] : undefined
+    const routed = this.routedModels.get(sessionId)
+    const effectiveModel = model || snap.usage?.model || routed?.model
+    const effectiveProvider = provider || snap.usage?.provider || routed?.provider
+    if (effectiveModel || effectiveProvider) {
+      this.routedModels.set(sessionId, { model: effectiveModel, provider: effectiveProvider })
+    }
+
+    const pricing = resolveModelPricing(effectiveModel)
+    const actualCostUsd = computeUsageCostUsd(normalized, pricing)
+
+    // Scale counterfactual saved tokens into the real API token scale for apples-to-apples baseline cost
+    const rawScale =
+      snap.deskTokens > 0 && normalized.totalPromptTokens > 0
+        ? normalized.totalPromptTokens / snap.deskTokens
+        : 1
+    const scale = Math.min(2.0, Math.max(0.5, rawScale))
+    const savedScaled = Math.round(snap.breakdown.savedTokens * scale)
+    const prevBaselinePrompt = prevSnap?.usage?.baselinePromptTokens ?? prevSnap?.rawTokens ?? 0
+    const baselinePromptTokens = Math.max(
+      prevBaselinePrompt,
+      normalized.totalPromptTokens + savedScaled,
+    )
+
+    const baselineCalc = computeBaselineStepCostUsd({
+      baselinePromptTokens,
+      prevBaselinePromptTokens: prevBaselinePrompt,
+      outputTokens: normalized.outputTokens,
+      cacheLikelyExpired: snap.cacheLikelyExpired,
+      isFirstStep: idx === 0,
+      pricing,
+      actualUsedCacheWrite: normalized.cacheWriteTokens > 0,
+    })
+
+    const metrics: StepUsageMetrics = {
+      model: effectiveModel,
+      provider: effectiveProvider,
+      pricingLabel: pricing.label,
+      inputPerMillion: pricing.inputPerMillion,
+      cacheReadPerMillion: pricing.cacheReadPerMillion,
+      cacheWritePerMillion: pricing.cacheWritePerMillion,
+      outputPerMillion: pricing.outputPerMillion,
+      uncachedInputTokens: normalized.uncachedInputTokens,
+      cacheReadTokens: normalized.cacheReadTokens,
+      cacheWriteTokens: normalized.cacheWriteTokens,
+      outputTokens: normalized.outputTokens,
+      totalPromptTokens: normalized.totalPromptTokens,
+      cacheHitRate: normalized.cacheHitRate,
+      actualCostUsd,
+      baselinePromptTokens,
+      baselineCacheReadTokens: baselineCalc.baselineCacheReadTokens,
+      baselineCostUsd: baselineCalc.baselineCostUsd,
+      source: 'api',
+    }
+
+    snap.usage = metrics
+    state.updatedAt = new Date().toISOString()
+    this.store.saveState(state)
+    return metrics
+  }
+
+  /** Aggregates session-wide cache hit rate, actual cost, and counterfactual no-workbench baseline cost. */
+  computeCostSummary(state: WorkbenchSessionState): SessionCostSummary {
+    const routed = this.routedModels.get(state.sessionId)
+    let latestModel = routed?.model
+    let totalPromptTokens = 0
+    let totalCacheReadTokens = 0
+    let totalCacheWriteTokens = 0
+    let totalUncachedInputTokens = 0
+    let totalOutputTokens = 0
+    let actualTotalCostUsd = 0
+    let baselineTotalCostUsd = 0
+    let apiMeasuredSteps = 0
+
+    let prevBaselinePrompt = 0
+    for (let i = 0; i < state.snapshots.length; i++) {
+      const snap = state.snapshots[i]
+      if (snap.usage) {
+        if (snap.usage.model) latestModel = snap.usage.model
+        totalPromptTokens += snap.usage.totalPromptTokens
+        totalCacheReadTokens += snap.usage.cacheReadTokens
+        totalCacheWriteTokens += snap.usage.cacheWriteTokens
+        totalUncachedInputTokens += snap.usage.uncachedInputTokens
+        totalOutputTokens += snap.usage.outputTokens
+        actualTotalCostUsd += snap.usage.actualCostUsd
+        baselineTotalCostUsd += snap.usage.baselineCostUsd
+        if (snap.usage.source === 'api') apiMeasuredSteps++
+        prevBaselinePrompt = snap.usage.baselinePromptTokens
+      } else {
+        // Graceful fallback for legacy snapshots recorded before v0.1.4
+        const pricing = resolveModelPricing(latestModel)
+        const prevDesk = i > 0 ? state.snapshots[i - 1].deskTokens : 0
+        const estCacheRead = i > 0 && !snap.cacheLikelyExpired ? Math.min(snap.deskTokens, prevDesk) : 0
+        const estUncached = Math.max(0, snap.deskTokens - estCacheRead)
+        const estUsage: NormalizedUsage = {
+          uncachedInputTokens: estUncached,
+          cacheReadTokens: estCacheRead,
+          cacheWriteTokens: 0,
+          outputTokens: 0,
+          totalPromptTokens: snap.deskTokens,
+          cacheHitRate: snap.deskTokens > 0 ? estCacheRead / snap.deskTokens : 0,
+          source: 'estimated',
+        }
+        const basePrompt = Math.max(prevBaselinePrompt, snap.rawTokens)
+        const baseCalc = computeBaselineStepCostUsd({
+          baselinePromptTokens: basePrompt,
+          prevBaselinePromptTokens: prevBaselinePrompt,
+          outputTokens: 0,
+          cacheLikelyExpired: snap.cacheLikelyExpired,
+          isFirstStep: i === 0,
+          pricing,
+          actualUsedCacheWrite: false,
+        })
+        totalPromptTokens += estUsage.totalPromptTokens
+        totalCacheReadTokens += estUsage.cacheReadTokens
+        totalUncachedInputTokens += estUsage.uncachedInputTokens
+        actualTotalCostUsd += computeUsageCostUsd(estUsage, pricing)
+        baselineTotalCostUsd += baseCalc.baselineCostUsd
+        prevBaselinePrompt = basePrompt
+      }
+    }
+
+    const pricing = resolveModelPricing(latestModel)
+    const overallCacheHitRate = totalPromptTokens > 0 ? totalCacheReadTokens / totalPromptTokens : 0
+    const savedCostUsd = baselineTotalCostUsd - actualTotalCostUsd
+    const savedCostRatio = baselineTotalCostUsd > 0 ? savedCostUsd / baselineTotalCostUsd : 0
+
+    return {
+      model: latestModel,
+      pricingLabel: pricing.label,
+      inputPerMillion: pricing.inputPerMillion,
+      cacheReadPerMillion: pricing.cacheReadPerMillion,
+      cacheWritePerMillion: pricing.cacheWritePerMillion,
+      outputPerMillion: pricing.outputPerMillion,
+      totalPromptTokens,
+      totalCacheReadTokens,
+      totalCacheWriteTokens,
+      totalUncachedInputTokens,
+      totalOutputTokens,
+      overallCacheHitRate,
+      actualTotalCostUsd,
+      baselineTotalCostUsd,
+      savedCostUsd,
+      savedCostRatio,
+      apiMeasuredSteps,
+      totalSteps: state.snapshots.length,
+    }
   }
 
   /**
