@@ -11,8 +11,8 @@ import type {
 } from './dsh-types.js'
 import { SidecarArchiveStore } from './archive.js'
 import {
-  computeBaselineStepCostUsd,
-  computeUsageCostUsd,
+  computeBaselineStepCostCny,
+  computeUsageCostCny,
   normalizeRawUsage,
   resolveModelPricing,
   type NormalizedUsage,
@@ -1414,7 +1414,7 @@ export class WorkbenchEngine {
       source: 'estimated',
     }
     const baselinePromptTokens = Math.max(prevBaselinePrompt, rawUnprojectedTokens)
-    const baselineCalc = computeBaselineStepCostUsd({
+    const baselineCalc = computeBaselineStepCostCny({
       baselinePromptTokens,
       prevBaselinePromptTokens: prevBaselinePrompt,
       outputTokens: 0,
@@ -1427,6 +1427,7 @@ export class WorkbenchEngine {
     const stepUsage: StepUsageMetrics = {
       model,
       provider,
+      currency: 'CNY',
       pricingLabel: pricing.label,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
@@ -1438,10 +1439,10 @@ export class WorkbenchEngine {
       outputTokens: estUsage.outputTokens,
       totalPromptTokens: estUsage.totalPromptTokens,
       cacheHitRate: estUsage.cacheHitRate,
-      actualCostUsd: computeUsageCostUsd(estUsage, pricing),
+      actualCostCny: computeUsageCostCny(estUsage, pricing),
       baselinePromptTokens,
       baselineCacheReadTokens: baselineCalc.baselineCacheReadTokens,
-      baselineCostUsd: baselineCalc.baselineCostUsd,
+      baselineCostCny: baselineCalc.baselineCostCny,
       source: 'estimated',
     }
 
@@ -1500,7 +1501,7 @@ export class WorkbenchEngine {
     }
 
     const pricing = resolveModelPricing(effectiveModel)
-    const actualCostUsd = computeUsageCostUsd(normalized, pricing)
+    const actualCostCny = computeUsageCostCny(normalized, pricing)
 
     // Scale counterfactual saved tokens into the real API token scale for apples-to-apples baseline cost
     const rawScale =
@@ -1515,7 +1516,7 @@ export class WorkbenchEngine {
       normalized.totalPromptTokens + savedScaled,
     )
 
-    const baselineCalc = computeBaselineStepCostUsd({
+    const baselineCalc = computeBaselineStepCostCny({
       baselinePromptTokens,
       prevBaselinePromptTokens: prevBaselinePrompt,
       outputTokens: normalized.outputTokens,
@@ -1528,6 +1529,7 @@ export class WorkbenchEngine {
     const metrics: StepUsageMetrics = {
       model: effectiveModel,
       provider: effectiveProvider,
+      currency: 'CNY',
       pricingLabel: pricing.label,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
@@ -1539,10 +1541,10 @@ export class WorkbenchEngine {
       outputTokens: normalized.outputTokens,
       totalPromptTokens: normalized.totalPromptTokens,
       cacheHitRate: normalized.cacheHitRate,
-      actualCostUsd,
+      actualCostCny,
       baselinePromptTokens,
       baselineCacheReadTokens: baselineCalc.baselineCacheReadTokens,
-      baselineCostUsd: baselineCalc.baselineCostUsd,
+      baselineCostCny: baselineCalc.baselineCostCny,
       source: 'api',
     }
 
@@ -1552,7 +1554,7 @@ export class WorkbenchEngine {
     return metrics
   }
 
-  /** Aggregates session-wide cache hit rate, actual cost, and counterfactual no-workbench baseline cost. */
+  /** Aggregates session-wide cache hit rate, actual cost (RMB), and counterfactual no-workbench baseline cost (RMB). */
   computeCostSummary(state: WorkbenchSessionState): SessionCostSummary {
     const routed = this.routedModels.get(state.sessionId)
     let latestModel = routed?.model
@@ -1561,8 +1563,8 @@ export class WorkbenchEngine {
     let totalCacheWriteTokens = 0
     let totalUncachedInputTokens = 0
     let totalOutputTokens = 0
-    let actualTotalCostUsd = 0
-    let baselineTotalCostUsd = 0
+    let actualTotalCostCny = 0
+    let baselineTotalCostCny = 0
     let apiMeasuredSteps = 0
 
     let prevBaselinePrompt = 0
@@ -1570,13 +1572,46 @@ export class WorkbenchEngine {
       const snap = state.snapshots[i]
       if (snap.usage) {
         if (snap.usage.model) latestModel = snap.usage.model
+        const pricing = resolveModelPricing(snap.usage.model || latestModel)
+        // Seamlessly upgrade any legacy v0.1.4 USD snapshot into RMB from its exact token counts
+        if (snap.usage.currency !== 'CNY' || typeof snap.usage.actualCostCny !== 'number') {
+          const norm: NormalizedUsage = {
+            uncachedInputTokens: snap.usage.uncachedInputTokens,
+            cacheReadTokens: snap.usage.cacheReadTokens,
+            cacheWriteTokens: snap.usage.cacheWriteTokens,
+            outputTokens: snap.usage.outputTokens,
+            totalPromptTokens: snap.usage.totalPromptTokens,
+            cacheHitRate: snap.usage.cacheHitRate,
+            source: snap.usage.source,
+          }
+          const basePrompt = Math.max(prevBaselinePrompt, snap.usage.baselinePromptTokens || snap.rawTokens)
+          const baseCalc = computeBaselineStepCostCny({
+            baselinePromptTokens: basePrompt,
+            prevBaselinePromptTokens: prevBaselinePrompt,
+            outputTokens: snap.usage.outputTokens,
+            cacheLikelyExpired: snap.cacheLikelyExpired,
+            isFirstStep: i === 0,
+            pricing,
+            actualUsedCacheWrite: snap.usage.cacheWriteTokens > 0,
+          })
+          snap.usage.currency = 'CNY'
+          snap.usage.pricingLabel = pricing.label
+          snap.usage.inputPerMillion = pricing.inputPerMillion
+          snap.usage.cacheReadPerMillion = pricing.cacheReadPerMillion
+          snap.usage.cacheWritePerMillion = pricing.cacheWritePerMillion
+          snap.usage.outputPerMillion = pricing.outputPerMillion
+          snap.usage.actualCostCny = computeUsageCostCny(norm, pricing)
+          snap.usage.baselinePromptTokens = basePrompt
+          snap.usage.baselineCacheReadTokens = baseCalc.baselineCacheReadTokens
+          snap.usage.baselineCostCny = baseCalc.baselineCostCny
+        }
         totalPromptTokens += snap.usage.totalPromptTokens
         totalCacheReadTokens += snap.usage.cacheReadTokens
         totalCacheWriteTokens += snap.usage.cacheWriteTokens
         totalUncachedInputTokens += snap.usage.uncachedInputTokens
         totalOutputTokens += snap.usage.outputTokens
-        actualTotalCostUsd += snap.usage.actualCostUsd
-        baselineTotalCostUsd += snap.usage.baselineCostUsd
+        actualTotalCostCny += snap.usage.actualCostCny
+        baselineTotalCostCny += snap.usage.baselineCostCny
         if (snap.usage.source === 'api') apiMeasuredSteps++
         prevBaselinePrompt = snap.usage.baselinePromptTokens
       } else {
@@ -1595,7 +1630,7 @@ export class WorkbenchEngine {
           source: 'estimated',
         }
         const basePrompt = Math.max(prevBaselinePrompt, snap.rawTokens)
-        const baseCalc = computeBaselineStepCostUsd({
+        const baseCalc = computeBaselineStepCostCny({
           baselinePromptTokens: basePrompt,
           prevBaselinePromptTokens: prevBaselinePrompt,
           outputTokens: 0,
@@ -1607,19 +1642,20 @@ export class WorkbenchEngine {
         totalPromptTokens += estUsage.totalPromptTokens
         totalCacheReadTokens += estUsage.cacheReadTokens
         totalUncachedInputTokens += estUsage.uncachedInputTokens
-        actualTotalCostUsd += computeUsageCostUsd(estUsage, pricing)
-        baselineTotalCostUsd += baseCalc.baselineCostUsd
+        actualTotalCostCny += computeUsageCostCny(estUsage, pricing)
+        baselineTotalCostCny += baseCalc.baselineCostCny
         prevBaselinePrompt = basePrompt
       }
     }
 
     const pricing = resolveModelPricing(latestModel)
     const overallCacheHitRate = totalPromptTokens > 0 ? totalCacheReadTokens / totalPromptTokens : 0
-    const savedCostUsd = baselineTotalCostUsd - actualTotalCostUsd
-    const savedCostRatio = baselineTotalCostUsd > 0 ? savedCostUsd / baselineTotalCostUsd : 0
+    const savedCostCny = baselineTotalCostCny - actualTotalCostCny
+    const savedCostRatio = baselineTotalCostCny > 0 ? savedCostCny / baselineTotalCostCny : 0
 
     return {
       model: latestModel,
+      currency: 'CNY',
       pricingLabel: pricing.label,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
@@ -1631,9 +1667,9 @@ export class WorkbenchEngine {
       totalUncachedInputTokens,
       totalOutputTokens,
       overallCacheHitRate,
-      actualTotalCostUsd,
-      baselineTotalCostUsd,
-      savedCostUsd,
+      actualTotalCostCny,
+      baselineTotalCostCny,
+      savedCostCny,
       savedCostRatio,
       apiMeasuredSteps,
       totalSteps: state.snapshots.length,

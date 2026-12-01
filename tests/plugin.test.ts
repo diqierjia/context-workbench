@@ -8,8 +8,8 @@ import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { apply, createWorkbenchUserMessage } from '../src/index.js'
 import {
-  computeBaselineStepCostUsd,
-  computeUsageCostUsd,
+  computeBaselineStepCostCny,
+  computeUsageCostCny,
   normalizeRawUsage,
   resolveModelPricing,
 } from '../src/pricing.js'
@@ -379,13 +379,14 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.equal(parsed.state.evictions[0].compacted, true)
   assert.equal(parsed.state.stats.compactCount, 1)
   assert.ok(parsed.costSummary, 'session API should include costSummary')
+  assert.equal(parsed.costSummary.currency, 'CNY')
   assert.equal(parsed.costSummary.pricingLabel, 'DeepSeek')
   assert.equal(parsed.costSummary.apiMeasuredSteps, 1)
   assert.equal(parsed.costSummary.totalPromptTokens, 1_600)
   assert.equal(parsed.costSummary.totalCacheReadTokens, 1_200)
   assert.ok(Math.abs(parsed.costSummary.overallCacheHitRate - 0.75) < 1e-6)
-  assert.ok(parsed.costSummary.actualTotalCostUsd > 0)
-  assert.ok(parsed.costSummary.baselineTotalCostUsd >= parsed.costSummary.actualTotalCostUsd)
+  assert.ok(parsed.costSummary.actualTotalCostCny > 0)
+  assert.ok(parsed.costSummary.baselineTotalCostCny >= parsed.costSummary.actualTotalCostCny)
 
   const resReplay = createMockRes()
   await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/replay.html'), resReplay)
@@ -396,6 +397,9 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.match(replayHtml, /缓存命中率/)
   assert.match(replayHtml, /实际累计花费/)
   assert.match(replayHtml, /不用工作台理论花费/)
+  assert.match(replayHtml, /¥/)
+  assert.ok(!replayHtml.includes('原始累加体积'), 'removed redundant raw volume card')
+  assert.ok(!replayHtml.includes('累计收走 / 固定取回'), 'removed redundant evict/pin summary card')
   assert.match(replayHtml, /function polylinePath/)
   assert.ok(!replayHtml.includes('smoothPath'), 'replay chart must use straight polylines, not Bezier curves')
   assert.equal(parsed.state.snapshots[0].conversationTurn, 1)
@@ -443,17 +447,19 @@ test('registerWorkbenchRoutes supports deferred Cordis ctx.inject(["webServer"])
   dispose()
 })
 
-test('pricing helpers compute exact cache hit rate, actual cost, counterfactual baseline cost, and client uses straight polyline', () => {
+test('pricing helpers compute exact RMB cache hit rate, actual cost, counterfactual baseline cost, and lean 3-card UI', () => {
   const dsPricing = resolveModelPricing('deepseek-v4.1-flash-1017')
   assert.equal(dsPricing.label, 'DeepSeek')
-  assert.equal(dsPricing.inputPerMillion, 0.28)
-  assert.equal(dsPricing.cacheReadPerMillion, 0.028)
+  assert.equal(dsPricing.currency, 'CNY')
+  assert.equal(dsPricing.inputPerMillion, 2.0)
+  assert.equal(dsPricing.cacheReadPerMillion, 0.2)
+  assert.equal(dsPricing.outputPerMillion, 3.0)
 
   const opus5Pricing = resolveModelPricing('claude-opus-5-5')
-  assert.equal(opus5Pricing.inputPerMillion, 4.0)
-  assert.equal(opus5Pricing.cacheReadPerMillion, 0.2)
-  assert.equal(opus5Pricing.cacheWritePerMillion, 5.0)
-  assert.equal(opus5Pricing.outputPerMillion, 20.0)
+  assert.equal(opus5Pricing.inputPerMillion, 28.8)
+  assert.equal(opus5Pricing.cacheReadPerMillion, 1.44)
+  assert.equal(opus5Pricing.cacheWritePerMillion, 36.0)
+  assert.equal(opus5Pricing.outputPerMillion, 144.0)
 
   // DSH canonical TokenUsage: inputTokens is uncached input
   const dshUsage = normalizeRawUsage({
@@ -464,8 +470,8 @@ test('pricing helpers compute exact cache hit rate, actual cost, counterfactual 
   })!
   assert.equal(dshUsage.totalPromptTokens, 100_000)
   assert.ok(Math.abs(dshUsage.cacheHitRate - 0.8) < 1e-9)
-  const expectedActual = (20_000 * 0.28 + 80_000 * 0.028 + 1_000 * 0.42) / 1_000_000
-  assert.ok(Math.abs(computeUsageCostUsd(dshUsage, dsPricing) - expectedActual) < 1e-12)
+  const expectedActual = (20_000 * 2.0 + 80_000 * 0.2 + 1_000 * 3.0) / 1_000_000
+  assert.ok(Math.abs(computeUsageCostCny(dshUsage, dsPricing) - expectedActual) < 1e-12)
 
   // OpenAI snake_case prompt_tokens includes cached_tokens
   const oaUsage = normalizeRawUsage({
@@ -479,7 +485,7 @@ test('pricing helpers compute exact cache hit rate, actual cost, counterfactual 
   assert.ok(Math.abs(oaUsage.cacheHitRate - 0.75) < 1e-9)
 
   // Counterfactual baseline: continuous step hits full previous prompt in cache, pays uncached only for delta
-  const baseStep = computeBaselineStepCostUsd({
+  const baseStep = computeBaselineStepCostCny({
     baselinePromptTokens: 150_000,
     prevBaselinePromptTokens: 120_000,
     outputTokens: 1_000,
@@ -490,14 +496,17 @@ test('pricing helpers compute exact cache hit rate, actual cost, counterfactual 
   })
   assert.equal(baseStep.baselineCacheReadTokens, 120_000)
   assert.equal(baseStep.baselineUncachedTokens, 30_000)
-  const expectedBase = (120_000 * 0.028 + 30_000 * 0.28 + 1_000 * 0.42) / 1_000_000
-  assert.ok(Math.abs(baseStep.baselineCostUsd - expectedBase) < 1e-12)
+  const expectedBase = (120_000 * 0.2 + 30_000 * 2.0 + 1_000 * 3.0) / 1_000_000
+  assert.ok(Math.abs(baseStep.baselineCostCny - expectedBase) < 1e-12)
 
-  // Client bundle uses straight polylines and displays cache-hit & cost comparison labels
+  // Client bundle uses straight polylines, RMB currency, and keeps only the 3 clean top metric cards
   const clientSrc = readFileSync(new URL('../../src/client.js', import.meta.url), 'utf8')
   assert.match(clientSrc, /function polylinePath/)
   assert.ok(!clientSrc.includes('smoothPath'), 'client.js must not use Bezier smoothPath')
+  assert.match(clientSrc, /function fmtRmb/)
   assert.match(clientSrc, /缓存命中率/)
   assert.match(clientSrc, /实际累计花费/)
   assert.match(clientSrc, /不用工作台理论花费/)
+  assert.ok(!clientSrc.includes('原始累加体积'), 'client.js should not render redundant raw volume card')
+  assert.ok(!clientSrc.includes('累计收走 / 固定取回'), 'client.js should not render redundant evict/pin summary card')
 })

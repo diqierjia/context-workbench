@@ -10,12 +10,11 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;')
 }
 
-function formatUsd(val: number): string {
-  if (!Number.isFinite(val) || val === 0) return '$0.00'
-  if (val < 0.001) return `$${val.toFixed(5)}`
-  if (val < 0.1) return `$${val.toFixed(4)}`
-  if (val < 10) return `$${val.toFixed(3)}`
-  return `$${val.toFixed(2)}`
+function formatRmb(val: number): string {
+  if (!Number.isFinite(val) || val === 0) return '¥0.00'
+  if (val < 0.01) return `¥${val.toFixed(4)}`
+  if (val < 1) return `¥${val.toFixed(3)}`
+  return `¥${val.toFixed(2)}`
 }
 
 /**
@@ -38,15 +37,9 @@ export function renderWorkbenchReplayHtml(
     costSummary: costSummary ?? null,
   }).replace(/</g, '\\u003c')
 
-  const latest = state.snapshots[state.snapshots.length - 1]
-  const latestDesk = latest?.deskTokens ?? 0
-  const latestRaw = latest?.rawTokens ?? 0
-  const latestPct = latest ? Math.round((latest.breakdown.occupancyRatio || 0) * 100) : 0
-  const savedRatio = latestRaw > 0 ? Math.round(((latestRaw - latestDesk) / latestRaw) * 100) : 0
-
   const overallHitPct = costSummary ? Math.round((costSummary.overallCacheHitRate || 0) * 100) : 0
-  const actualCost = costSummary?.actualTotalCostUsd ?? 0
-  const baselineCost = costSummary?.baselineTotalCostUsd ?? 0
+  const actualCost = costSummary?.actualTotalCostCny ?? 0
+  const baselineCost = costSummary?.baselineTotalCostCny ?? 0
   const costDiff = baselineCost - actualCost
   const costDiffPct = baselineCost > 0 ? Math.round((Math.abs(costDiff) / baselineCost) * 100) : 0
 
@@ -143,37 +136,22 @@ export function renderWorkbenchReplayHtml(
 
   <div class="metrics">
     <div>
-      <div class="metric-k">最终上下文</div>
-      <div class="metric-v">${formatTokensK(latestDesk)}${savedRatio > 0 ? `<span class="save-chip">省 ${savedRatio}%</span>` : ''}</div>
-      <div class="metric-s">占窗口 ${latestPct}%</div>
-    </div>
-    <div>
-      <div class="metric-k">原始累加体积</div>
-      <div class="metric-v">${formatTokensK(latestRaw)}</div>
-      <div class="metric-s">不整理时的长度</div>
-    </div>
-    <div>
-      <div class="metric-k">累计收走 / 固定取回</div>
-      <div class="metric-v">${state.stats.evictCount} 次</div>
-      <div class="metric-s">释放 ${formatTokensK(state.stats.evictTokensSaved)} · ${state.pins.length} 固定 · ${state.stats.retrieveCount} 取回</div>
-    </div>
-    <div>
       <div class="metric-k">缓存命中率</div>
       <div class="metric-v">${overallHitPct}%</div>
       <div class="metric-s">${costSummary && costSummary.totalPromptTokens > 0 ? `命中 ${formatTokensK(costSummary.totalCacheReadTokens)} / ${formatTokensK(costSummary.totalPromptTokens)}` : '暂无输入统计'}</div>
     </div>
     <div>
       <div class="metric-k">实际累计花费</div>
-      <div class="metric-v">${formatUsd(actualCost)}</div>
+      <div class="metric-v">${formatRmb(actualCost)}</div>
       <div class="metric-s">${escapeHtml(costSummary?.pricingLabel || '估算')}</div>
     </div>
     <div>
       <div class="metric-k">不用工作台理论花费</div>
-      <div class="metric-v">${formatUsd(baselineCost)}${costDiffPct > 0 ? `<span class="${costDiff >= 0 ? 'save-chip' : 'warn-chip'}">${costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`}</span>` : ''}</div>
+      <div class="metric-v">${formatRmb(baselineCost)}${costDiffPct > 0 ? `<span class="${costDiff >= 0 ? 'save-chip' : 'warn-chip'}">${costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`}</span>` : ''}</div>
       <div class="metric-s">按纯累加保前缀缓存推算</div>
     </div>
   </div>
-  ${costSummary ? `<div class="cost-note">计费口径（${costSummary.model ? `${escapeHtml(costSummary.model)} · ` : ''}${escapeHtml(costSummary.pricingLabel)}）：输入 $${costSummary.inputPerMillion} / 缓存读 $${costSummary.cacheReadPerMillion} / 输出 $${costSummary.outputPerMillion}（每百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量。</div>` : ''}
+  ${costSummary ? `<div class="cost-note">计费口径（${costSummary.model ? `${escapeHtml(costSummary.model)} · ` : ''}${escapeHtml(costSummary.pricingLabel)}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量。</div>` : ''}
 
   <div class="card">
     <div class="card-head">
@@ -221,13 +199,12 @@ const COLORS = [
   ['usageLineTokens', '用量行', '#a8a29e'],
 ];
 function fmtK(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'K' : String(n); }
-function fmtUsd(n) {
+function fmtRmb(n) {
   const v = Number(n || 0);
-  if (v === 0) return '$0.00';
-  if (v < 0.001) return '$' + v.toFixed(5);
-  if (v < 0.1) return '$' + v.toFixed(4);
-  if (v < 10) return '$' + v.toFixed(3);
-  return '$' + v.toFixed(2);
+  if (!Number.isFinite(v) || v === 0) return '¥0.00';
+  if (v < 0.01) return '¥' + v.toFixed(4);
+  if (v < 1) return '¥' + v.toFixed(3);
+  return '¥' + v.toFixed(2);
 }
 function polylinePath(pts) {
   if (!pts.length) return '';
@@ -310,7 +287,7 @@ function renderTurn(idx) {
   const pct = Math.round((snap.breakdown.occupancyRatio || 0) * 100);
   title.textContent = '第 ' + snap.turn + ' 步内容构成';
   const u = snap.usage;
-  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtUsd(u.actualCostUsd) + ' / 理论 ' + fmtUsd(u.baselineCostUsd) : '') + ' · 拖动滑块或点击折线节点切换';
+  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtRmb(u.actualCostCny) + ' / 理论 ' + fmtRmb(u.baselineCostCny) : '') + ' · 拖动滑块或点击折线节点切换';
   const denom = Math.max(1, snap.deskTokens);
   bar.innerHTML = COLORS.map(([k, name, color]) => {
     const v = snap.breakdown[k] || 0;

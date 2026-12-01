@@ -107,6 +107,7 @@ export interface DeskBreakdown {
 export interface StepUsageMetrics {
   model?: string
   provider?: string
+  currency: 'CNY'
   pricingLabel: string
   inputPerMillion: number
   cacheReadPerMillion: number
@@ -118,10 +119,10 @@ export interface StepUsageMetrics {
   outputTokens: number
   totalPromptTokens: number
   cacheHitRate: number
-  actualCostUsd: number
+  actualCostCny: number
   baselinePromptTokens: number
   baselineCacheReadTokens: number
-  baselineCostUsd: number
+  baselineCostCny: number
   source: 'api' | 'estimated'
 }
 
@@ -146,6 +147,7 @@ export interface TurnSnapshot {
 
 export interface SessionCostSummary {
   model?: string
+  currency: 'CNY'
   pricingLabel: string
   inputPerMillion: number
   cacheReadPerMillion: number
@@ -157,9 +159,9 @@ export interface SessionCostSummary {
   totalUncachedInputTokens: number
   totalOutputTokens: number
   overallCacheHitRate: number
-  actualTotalCostUsd: number
-  baselineTotalCostUsd: number
-  savedCostUsd: number
+  actualTotalCostCny: number
+  baselineTotalCostCny: number
+  savedCostCny: number
   savedCostRatio: number
   apiMeasuredSteps: number
   totalSteps: number

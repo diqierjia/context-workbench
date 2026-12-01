@@ -1,18 +1,21 @@
 /**
- * Model pricing table (USD per 1M tokens) and cost calculation helpers.
- * Covers models commonly used in DeepSeek Harness and aligns Opus 5.5 rates
- * with the original Context Workbench benchmark reports.
+ * Model pricing table (RMB / CNY per 1M tokens) and cost calculation helpers.
+ * DeepSeek uses official RMB rates (¥2.00 input / ¥0.20 cache read / ¥3.00 output per 1M tokens).
+ * USD-billed models are converted to RMB at a transparent reference rate (1 USD = 7.2 CNY).
  */
+
+export const USD_TO_CNY = 7.2
 
 export interface ModelPricing {
   label: string
-  /** Uncached input tokens ($ / 1M). */
+  currency: 'CNY'
+  /** Uncached input tokens (¥ / 1M). */
   inputPerMillion: number
-  /** Cached input read tokens ($ / 1M). */
+  /** Cached input read tokens (¥ / 1M). */
   cacheReadPerMillion: number
-  /** Cache creation/write tokens ($ / 1M). */
+  /** Cache creation/write tokens (¥ / 1M). */
   cacheWritePerMillion: number
-  /** Output tokens ($ / 1M). */
+  /** Output tokens (¥ / 1M). */
   outputPerMillion: number
   /** Whether this provider family bills cache writes separately from uncached input. */
   usesCacheWriteSurcharge: boolean
@@ -28,15 +31,20 @@ export interface NormalizedUsage {
   source: 'api' | 'estimated'
 }
 
+function usdToCny(usd: number): number {
+  return Math.round(usd * USD_TO_CNY * 100) / 100
+}
+
 const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
   {
     match: /deepseek/i,
     pricing: {
       label: 'DeepSeek',
-      inputPerMillion: 0.28,
-      cacheReadPerMillion: 0.028,
-      cacheWritePerMillion: 0.28,
-      outputPerMillion: 0.42,
+      currency: 'CNY',
+      inputPerMillion: 2.0,
+      cacheReadPerMillion: 0.2,
+      cacheWritePerMillion: 2.0,
+      outputPerMillion: 3.0,
       usesCacheWriteSurcharge: false,
     },
   },
@@ -44,10 +52,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /claude[-_ ]?opus[-_ ]?5/i,
     pricing: {
       label: 'Claude Opus 5.x',
-      inputPerMillion: 4.0,
-      cacheReadPerMillion: 0.2,
-      cacheWritePerMillion: 5.0,
-      outputPerMillion: 20.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(4.0),
+      cacheReadPerMillion: usdToCny(0.2),
+      cacheWritePerMillion: usdToCny(5.0),
+      outputPerMillion: usdToCny(20.0),
       usesCacheWriteSurcharge: true,
     },
   },
@@ -55,10 +64,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /claude[-_ ]?opus/i,
     pricing: {
       label: 'Claude Opus',
-      inputPerMillion: 5.0,
-      cacheReadPerMillion: 0.5,
-      cacheWritePerMillion: 6.25,
-      outputPerMillion: 25.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(5.0),
+      cacheReadPerMillion: usdToCny(0.5),
+      cacheWritePerMillion: usdToCny(6.25),
+      outputPerMillion: usdToCny(25.0),
       usesCacheWriteSurcharge: true,
     },
   },
@@ -66,10 +76,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /claude[-_ ]?sonnet/i,
     pricing: {
       label: 'Claude Sonnet',
-      inputPerMillion: 3.0,
-      cacheReadPerMillion: 0.3,
-      cacheWritePerMillion: 3.75,
-      outputPerMillion: 15.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(3.0),
+      cacheReadPerMillion: usdToCny(0.3),
+      cacheWritePerMillion: usdToCny(3.75),
+      outputPerMillion: usdToCny(15.0),
       usesCacheWriteSurcharge: true,
     },
   },
@@ -77,10 +88,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /claude[-_ ]?haiku/i,
     pricing: {
       label: 'Claude Haiku',
-      inputPerMillion: 0.8,
-      cacheReadPerMillion: 0.08,
-      cacheWritePerMillion: 1.0,
-      outputPerMillion: 4.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(0.8),
+      cacheReadPerMillion: usdToCny(0.08),
+      cacheWritePerMillion: usdToCny(1.0),
+      outputPerMillion: usdToCny(4.0),
       usesCacheWriteSurcharge: true,
     },
   },
@@ -88,10 +100,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /gpt[-_ ]?(5|6).*(mini|nano|astra)/i,
     pricing: {
       label: 'GPT Mini/Astra',
-      inputPerMillion: 0.5,
-      cacheReadPerMillion: 0.05,
-      cacheWritePerMillion: 0.5,
-      outputPerMillion: 2.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(0.5),
+      cacheReadPerMillion: usdToCny(0.05),
+      cacheWritePerMillion: usdToCny(0.5),
+      outputPerMillion: usdToCny(2.0),
       usesCacheWriteSurcharge: false,
     },
   },
@@ -99,10 +112,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /gpt[-_ ]?(5|6)/i,
     pricing: {
       label: 'GPT-5/6',
-      inputPerMillion: 2.5,
-      cacheReadPerMillion: 0.25,
-      cacheWritePerMillion: 2.5,
-      outputPerMillion: 10.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(2.5),
+      cacheReadPerMillion: usdToCny(0.25),
+      cacheWritePerMillion: usdToCny(2.5),
+      outputPerMillion: usdToCny(10.0),
       usesCacheWriteSurcharge: false,
     },
   },
@@ -110,10 +124,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /gpt[-_ ]?4o[-_ ]?mini/i,
     pricing: {
       label: 'GPT-4o mini',
-      inputPerMillion: 0.15,
-      cacheReadPerMillion: 0.075,
-      cacheWritePerMillion: 0.15,
-      outputPerMillion: 0.6,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(0.15),
+      cacheReadPerMillion: usdToCny(0.075),
+      cacheWritePerMillion: usdToCny(0.15),
+      outputPerMillion: usdToCny(0.6),
       usesCacheWriteSurcharge: false,
     },
   },
@@ -121,10 +136,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /gpt[-_ ]?4o/i,
     pricing: {
       label: 'GPT-4o',
-      inputPerMillion: 2.5,
-      cacheReadPerMillion: 1.25,
-      cacheWritePerMillion: 2.5,
-      outputPerMillion: 10.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(2.5),
+      cacheReadPerMillion: usdToCny(1.25),
+      cacheWritePerMillion: usdToCny(2.5),
+      outputPerMillion: usdToCny(10.0),
       usesCacheWriteSurcharge: false,
     },
   },
@@ -132,10 +148,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
     match: /gemini/i,
     pricing: {
       label: 'Gemini',
-      inputPerMillion: 1.25,
-      cacheReadPerMillion: 0.125,
-      cacheWritePerMillion: 1.25,
-      outputPerMillion: 5.0,
+      currency: 'CNY',
+      inputPerMillion: usdToCny(1.25),
+      cacheReadPerMillion: usdToCny(0.125),
+      cacheWritePerMillion: usdToCny(1.25),
+      outputPerMillion: usdToCny(5.0),
       usesCacheWriteSurcharge: false,
     },
   },
@@ -143,10 +160,11 @@ const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
 
 const DEFAULT_PRICING: ModelPricing = {
   label: '默认估算',
-  inputPerMillion: 2.0,
-  cacheReadPerMillion: 0.2,
-  cacheWritePerMillion: 2.5,
-  outputPerMillion: 8.0,
+  currency: 'CNY',
+  inputPerMillion: usdToCny(2.0),
+  cacheReadPerMillion: usdToCny(0.2),
+  cacheWritePerMillion: usdToCny(2.5),
+  outputPerMillion: usdToCny(8.0),
   usesCacheWriteSurcharge: false,
 }
 
@@ -223,7 +241,7 @@ export function normalizeRawUsage(raw: Record<string, unknown> | undefined): Nor
   return null
 }
 
-export function computeUsageCostUsd(usage: NormalizedUsage, pricing: ModelPricing): number {
+export function computeUsageCostCny(usage: NormalizedUsage, pricing: ModelPricing): number {
   const cost =
     (usage.uncachedInputTokens * pricing.inputPerMillion +
       usage.cacheReadTokens * pricing.cacheReadPerMillion +
@@ -234,12 +252,12 @@ export function computeUsageCostUsd(usage: NormalizedUsage, pricing: ModelPricin
 }
 
 /**
- * Computes counterfactual baseline (no-workbench append-only) cost for one step:
+ * Computes counterfactual baseline (no-workbench append-only) cost (in RMB / CNY) for one step:
  * - On step 1 or after an idle cache expiry, baseline pays full uncached/write cost for its full prompt.
  * - On continuous steps, baseline keeps its entire previous prompt byte-identical in cache
  *   (`prevBaselinePromptTokens` hits cache read) and pays uncached/write only for the newly appended delta.
  */
-export function computeBaselineStepCostUsd(params: {
+export function computeBaselineStepCostCny(params: {
   baselinePromptTokens: number
   prevBaselinePromptTokens: number
   outputTokens: number
@@ -250,7 +268,7 @@ export function computeBaselineStepCostUsd(params: {
 }): {
   baselineCacheReadTokens: number
   baselineUncachedTokens: number
-  baselineCostUsd: number
+  baselineCostCny: number
 } {
   const {
     baselinePromptTokens,
@@ -269,7 +287,7 @@ export function computeBaselineStepCostUsd(params: {
       ? pricing.cacheWritePerMillion
       : pricing.inputPerMillion
 
-  const baselineCostUsd =
+  const baselineCostCny =
     (cacheHit * pricing.cacheReadPerMillion +
       freshTokens * freshRate +
       outputTokens * pricing.outputPerMillion) /
@@ -278,6 +296,6 @@ export function computeBaselineStepCostUsd(params: {
   return {
     baselineCacheReadTokens: cacheHit,
     baselineUncachedTokens: freshTokens,
-    baselineCostUsd: Math.max(0, baselineCostUsd),
+    baselineCostCny: Math.max(0, baselineCostCny),
   }
 }

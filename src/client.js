@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v4'
+    const STYLE_ID = 'cw-dsh-styles-v5'
 
     const SEGMENTS = [
       { key: 'systemTokens', label: '系统提示', color: '#6366f1' },
@@ -28,13 +28,12 @@ window.__ModuleLoader__.load({
       return String(val)
     }
 
-    function fmtUsd(n) {
+    function fmtRmb(n) {
       const val = Number(n || 0)
-      if (val === 0) return '$0.00'
-      if (val < 0.001) return '$' + val.toFixed(5)
-      if (val < 0.1) return '$' + val.toFixed(4)
-      if (val < 10) return '$' + val.toFixed(3)
-      return '$' + val.toFixed(2)
+      if (!Number.isFinite(val) || val === 0) return '¥0.00'
+      if (val < 0.01) return '¥' + val.toFixed(4)
+      if (val < 1) return '¥' + val.toFixed(3)
+      return '¥' + val.toFixed(2)
     }
 
     function polylinePath(points) {
@@ -342,14 +341,12 @@ window.__ModuleLoader__.load({
       const breakdown = activeSnap?.breakdown
       const deskTokens = activeSnap?.deskTokens || 0
       const rawTokens = activeSnap?.rawTokens || 0
-      const pct = Math.round(((breakdown?.occupancyRatio || 0) * 100))
-      const savedRatio = rawTokens > 0 ? Math.round(((rawTokens - deskTokens) / rawTokens) * 100) : 0
       const replayUrl = `${API_BASE}/session/${encodeURIComponent(sessionId)}/replay.html`
 
       const overallHitPct = costSummary ? Math.round((costSummary.overallCacheHitRate || 0) * 100) : 0
       const stepHitPct = activeUsage ? Math.round((activeUsage.cacheHitRate || 0) * 100) : null
-      const actualCost = costSummary?.actualTotalCostUsd || 0
-      const baselineCost = costSummary?.baselineTotalCostUsd || 0
+      const actualCost = costSummary?.actualTotalCostCny || 0
+      const baselineCost = costSummary?.baselineTotalCostCny || 0
       const costDiff = baselineCost - actualCost
       const costDiffPct = baselineCost > 0 ? Math.round((Math.abs(costDiff) / baselineCost) * 100) : 0
 
@@ -368,24 +365,6 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'cw-metrics' },
             h('div', { className: 'cw-metric' },
-              h('div', { className: 'cw-metric-k' }, activeSnap ? `第 ${activeSnap.turn} 步上下文` : '当前上下文'),
-              h('div', { className: 'cw-metric-v' },
-                fmtK(deskTokens),
-                savedRatio > 0 ? h('span', { className: 'cw-save-chip' }, `省 ${savedRatio}%`) : null,
-              ),
-              h('div', { className: 'cw-metric-s' }, `占窗口 ${pct}%`),
-            ),
-            h('div', { className: 'cw-metric' },
-              h('div', { className: 'cw-metric-k' }, '原始累加体积'),
-              h('div', { className: 'cw-metric-v' }, fmtK(rawTokens)),
-              h('div', { className: 'cw-metric-s' }, '不整理时的长度'),
-            ),
-            h('div', { className: 'cw-metric' },
-              h('div', { className: 'cw-metric-k' }, '累计收走 / 固定取回'),
-              h('div', { className: 'cw-metric-v' }, `${state.stats.evictCount} 次`),
-              h('div', { className: 'cw-metric-s' }, `释放 ${fmtK(state.stats.evictTokensSaved)} · ${state.pins.length} 固定 · ${state.stats.retrieveCount} 取回`),
-            ),
-            h('div', { className: 'cw-metric' },
               h('div', { className: 'cw-metric-k' }, '缓存命中率'),
               h('div', { className: 'cw-metric-v' }, `${overallHitPct}%`),
               h('div', { className: 'cw-metric-s' },
@@ -396,17 +375,17 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'cw-metric' },
               h('div', { className: 'cw-metric-k' }, '实际累计花费'),
-              h('div', { className: 'cw-metric-v' }, fmtUsd(actualCost)),
+              h('div', { className: 'cw-metric-v' }, fmtRmb(actualCost)),
               h('div', { className: 'cw-metric-s' },
                 activeUsage
-                  ? `本步 ${fmtUsd(activeUsage.actualCostUsd)} · ${costSummary?.pricingLabel || '估算'}`
+                  ? `本步 ${fmtRmb(activeUsage.actualCostCny)} · ${costSummary?.pricingLabel || '估算'}`
                   : (costSummary?.pricingLabel || '估算'),
               ),
             ),
             h('div', { className: 'cw-metric' },
               h('div', { className: 'cw-metric-k' }, '不用工作台理论花费'),
               h('div', { className: 'cw-metric-v' },
-                fmtUsd(baselineCost),
+                fmtRmb(baselineCost),
                 costDiffPct > 0
                   ? h('span', { className: costDiff >= 0 ? 'cw-save-chip' : 'cw-warn-chip' },
                       costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`,
@@ -415,7 +394,7 @@ window.__ModuleLoader__.load({
               ),
               h('div', { className: 'cw-metric-s' },
                 activeUsage
-                  ? `本步理论 ${fmtUsd(activeUsage.baselineCostUsd)} · 纯累加保前缀缓存`
+                  ? `本步理论 ${fmtRmb(activeUsage.baselineCostCny)} · 纯累加保前缀缓存`
                   : '按纯累加保前缀缓存推算',
               ),
             ),
@@ -423,7 +402,7 @@ window.__ModuleLoader__.load({
 
           costSummary
             ? h('div', { className: 'cw-cost-note' },
-                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 $${costSummary.inputPerMillion} / 缓存读 $${costSummary.cacheReadPerMillion} / 输出 $${costSummary.outputPerMillion}（每百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
+                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
               )
             : null,
 
@@ -446,7 +425,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cw-card-head', style: { marginBottom: '10px' } },
               h('span', { className: 'cw-card-title', style: { fontSize: '13.5px' } }, activeSnap ? `第 ${activeSnap.turn} 步内容构成` : '内容构成'),
               h('span', { className: 'cw-card-sub' },
-                `点击折线节点切换步骤 · 合计 ${fmtK(deskTokens)} Token${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtUsd(activeUsage.actualCostUsd)} / 理论 ${fmtUsd(activeUsage.baselineCostUsd)}` : ''}`,
+                `点击折线节点切换步骤 · 合计 ${fmtK(deskTokens)} Token${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtRmb(activeUsage.actualCostCny)} / 理论 ${fmtRmb(activeUsage.baselineCostCny)}` : ''}`,
               ),
             ),
             h('div', { className: 'cw-bar' },
