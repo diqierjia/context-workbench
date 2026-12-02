@@ -71,6 +71,33 @@ export async function handleWorkbenchRequest(
     return
   }
 
+  if (pathname === '/pricing' && method === 'GET') {
+    void engine.pricing.ensureCatalogFresh()
+    sendJson(res, 200, { ok: true, custom: engine.pricing.listCustomPricing(), catalogReady: engine.pricing.isCatalogReady(), catalogFetchedAt: engine.pricing.getCatalogFetchedAt() })
+    return
+  }
+  if (pathname === '/pricing' && method === 'POST') {
+    const body = await readJsonBody(req)
+    const key = typeof body.key === 'string' ? body.key.trim() : ''
+    if (!key) { sendJson(res, 400, { ok: false, error: 'A pricing key is required' }); return }
+    if (body.reset === true) {
+      engine.pricing.deleteCustomPricing(key)
+      sendJson(res, 200, { ok: true, reset: true, key })
+      return
+    }
+    const input = body.inputPerMillion
+    const read = body.cacheReadPerMillion
+    const write = body.cacheWritePerMillion ?? input
+    const output = body.outputPerMillion
+    if (![input, read, write, output].every(n => typeof n === 'number' && Number.isFinite(n) && n >= 0)) {
+      sendJson(res, 400, { ok: false, error: 'Rates must be non-negative finite numbers' })
+      return
+    }
+    const entry = engine.pricing.setCustomPricing({ key, label: typeof body.label === 'string' ? body.label : undefined, inputPerMillion: input as number, cacheReadPerMillion: read as number, cacheWritePerMillion: write as number, outputPerMillion: output as number })
+    sendJson(res, 200, { ok: true, entry })
+    return
+  }
+
   // Match /session/:id/...
   const sessionMatch = /^\/session\/([^/]+)(.*)$/.exec(pathname)
   if (!sessionMatch) {
@@ -83,6 +110,7 @@ export async function handleWorkbenchRequest(
 
   // GET /session/:id
   if (method === 'GET' && (rest === '' || rest === '/')) {
+    void engine.pricing.ensureCatalogFresh()
     const state = engine.getOrCreateSession(sessionId)
     sendJson(res, 200, {
       ok: true,

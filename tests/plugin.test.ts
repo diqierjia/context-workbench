@@ -181,6 +181,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
 
   const dispose = apply(mockCtx, {
     dataDir: dir,
+    enableOnlinePricing: false,
     minEvictTokens: 20,
     contextWindowTokens: 2_000,
     warnThresholdRatio: 0.2,

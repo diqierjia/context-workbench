@@ -26,6 +26,8 @@ export { renderWorkbenchReplayHtml } from './replay.js'
 export { buildWorkbenchSystemPrompt } from './prompts.js'
 export { handleWorkbenchRequest, registerWorkbenchRoutes } from './web.js'
 export * from './types.js'
+export { PricingBook, formatDisplayModel, stripModelRoutingPrefix } from './pricing.js'
+export type { CustomPricingEntry, PricingSource } from './pricing.js'
 
 function resolvePluginConfig(raw?: Partial<WorkbenchConfig>): WorkbenchConfig {
   const defaultDataDir = join(homedir(), '.dsh', 'context-workbench')

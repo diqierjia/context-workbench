@@ -16,7 +16,8 @@ import {
   computeBaselineStepCostCny,
   computeUsageCostCny,
   normalizeRawUsage,
-  resolveModelPricing,
+  PricingBook,
+  formatDisplayModel,
   type NormalizedUsage,
 } from './pricing.js'
 import { estimateMessageTokens, estimateTokens, extractMessageText, formatTokensK } from './tokens.js'
@@ -352,6 +353,7 @@ function extractSystemText(system: DshGenerateOptions['system'], messages: DshMe
 export class WorkbenchEngine {
   readonly config: WorkbenchConfig
   readonly store: SidecarArchiveStore
+  readonly pricing: PricingBook
   private readonly sessions = new Map<string, WorkbenchSessionState>()
   private readonly liveSessions = new Map<string, DshSessionLike>()
   private readonly trackers = new Map<string, SessionTracker>()
@@ -361,6 +363,7 @@ export class WorkbenchEngine {
   constructor(partialConfig: Partial<WorkbenchConfig> = {}) {
     this.config = { ...DEFAULT_CONFIG, ...partialConfig }
     this.store = new SidecarArchiveStore(this.config.dataDir)
+    this.pricing = new PricingBook(this.config.dataDir, { enableOnlinePricing: this.config.enableOnlinePricing })
   }
 
   setActiveSession(sessionId: string, dshSession?: DshSessionLike): void {
@@ -1564,7 +1567,7 @@ export class WorkbenchEngine {
 
     const routed = this.routedModels.get(sessionId)
     const model = options.model || routed?.model
-    const provider = options.provider || routed?.provider
+    const provider = options.provider || (options.model && options.model !== routed?.model ? undefined : routed?.provider)
     if (model || provider) {
       this.routedModels.set(sessionId, { model, provider })
     }
@@ -1572,7 +1575,7 @@ export class WorkbenchEngine {
     const prevSnap = state.snapshots[state.snapshots.length - 1]
     const prevBaselinePrompt = prevSnap?.usage?.baselinePromptTokens ?? prevSnap?.rawTokens ?? 0
     const isFirstStep = state.snapshots.length === 0
-    const pricing = resolveModelPricing(model)
+    const pricing = this.pricing.resolve(model, provider)
     const estCacheRead =
       !isFirstStep && !cacheLikelyExpired && prevSnap
         ? Math.min(totalDeskTokens, prevSnap.deskTokens)
@@ -1603,6 +1606,7 @@ export class WorkbenchEngine {
       provider,
       currency: 'CNY',
       pricingLabel: pricing.label,
+      pricingSource: pricing.source,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
       cacheWritePerMillion: pricing.cacheWritePerMillion,
@@ -1856,12 +1860,12 @@ export class WorkbenchEngine {
     const prevSnap = idx > 0 ? state.snapshots[idx - 1] : undefined
     const routed = this.routedModels.get(sessionId)
     const effectiveModel = model || snap.usage?.model || routed?.model
-    const effectiveProvider = provider || snap.usage?.provider || routed?.provider
+    const effectiveProvider = provider || snap.usage?.provider || (model && model !== routed?.model ? undefined : routed?.provider)
     if (effectiveModel || effectiveProvider) {
       this.routedModels.set(sessionId, { model: effectiveModel, provider: effectiveProvider })
     }
 
-    const pricing = resolveModelPricing(effectiveModel)
+    const pricing = this.pricing.resolve(effectiveModel, effectiveProvider)
     const actualCostCny = computeUsageCostCny(normalized, pricing)
 
     // Add savedTokens directly (do NOT scale by totalPrompt/deskTokens, which would inflate savedTokens
@@ -1887,6 +1891,7 @@ export class WorkbenchEngine {
       provider: effectiveProvider,
       currency: 'CNY',
       pricingLabel: pricing.label,
+      pricingSource: pricing.source,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
       cacheWritePerMillion: pricing.cacheWritePerMillion,
@@ -1921,7 +1926,8 @@ export class WorkbenchEngine {
       routed?.model ||
       [...state.snapshots].reverse().find(s => s.usage?.model)?.usage?.model ||
       projCache.model
-    const sessionPricing = resolveModelPricing(latestModel)
+    let latestProvider = routed?.provider || [...state.snapshots].reverse().find(s => s.usage?.provider)?.usage?.provider
+    const sessionPricing = this.pricing.resolve(latestModel, latestProvider)
 
     let totalPromptTokens = 0
     let totalCacheReadTokens = 0
@@ -1934,6 +1940,9 @@ export class WorkbenchEngine {
     let apiPromptSum = 0
     let apiCacheReadSum = 0
     let apiOutputSum = 0
+    let apiUncachedSum = 0
+    let apiWriteSum = 0
+    let apiActualCost = 0
     let apiBaselineCost = 0
     let estimatedBaselineCost = 0
     let estPromptSum = 0
@@ -1946,8 +1955,10 @@ export class WorkbenchEngine {
       )
 
       if (snap.usage) {
+        if (snap.usage.model && snap.usage.model !== latestModel) latestProvider = undefined
         if (snap.usage.model) latestModel = snap.usage.model
-        const pricing = resolveModelPricing(snap.usage.model || latestModel)
+        if (snap.usage.provider) latestProvider = snap.usage.provider
+        const pricing = this.pricing.resolve(snap.usage.model || latestModel, snap.usage.provider || latestProvider)
         const basePrompt = Math.max(
           prevBaselinePrompt,
           snap.usage.totalPromptTokens + snap.breakdown.savedTokens,
@@ -1976,6 +1987,7 @@ export class WorkbenchEngine {
         snap.cacheLikelyExpired = stepCacheExpired
         snap.usage.currency = 'CNY'
         snap.usage.pricingLabel = pricing.label
+        snap.usage.pricingSource = pricing.source
         snap.usage.inputPerMillion = pricing.inputPerMillion
         snap.usage.cacheReadPerMillion = pricing.cacheReadPerMillion
         snap.usage.cacheWritePerMillion = pricing.cacheWritePerMillion
@@ -1997,6 +2009,9 @@ export class WorkbenchEngine {
           apiPromptSum += snap.usage.totalPromptTokens
           apiCacheReadSum += snap.usage.cacheReadTokens
           apiOutputSum += snap.usage.outputTokens
+          apiUncachedSum += snap.usage.uncachedInputTokens
+          apiWriteSum += snap.usage.cacheWriteTokens
+          apiActualCost += stepActualCny
           apiBaselineCost += baseCalc.baselineCostCny
         } else {
           estPromptSum += snap.usage.totalPromptTokens
@@ -2038,7 +2053,7 @@ export class WorkbenchEngine {
       }
     }
 
-    const pricing = resolveModelPricing(latestModel)
+    const pricing = this.pricing.resolve(latestModel, latestProvider)
     let dshTotalsSynced = false
     const native = apiMeasuredSteps < state.snapshots.length ? projCache.totals : null
     if (native && native.totalPromptTokens > 0) {
@@ -2054,7 +2069,13 @@ export class WorkbenchEngine {
       totalCacheWriteTokens = native.cacheWriteTokens
       totalUncachedInputTokens = native.uncachedInputTokens
       totalOutputTokens = native.outputTokens
-      actualTotalCostCny = computeUsageCostCny(native, pricing)
+      actualTotalCostCny = apiActualCost + computeUsageCostCny({
+        ...native,
+        uncachedInputTokens: Math.max(0, native.uncachedInputTokens - apiUncachedSum),
+        cacheReadTokens: Math.max(0, native.cacheReadTokens - apiCacheReadSum),
+        cacheWriteTokens: Math.max(0, native.cacheWriteTokens - apiWriteSum),
+        outputTokens: Math.max(0, native.outputTokens - apiOutputSum),
+      }, pricing)
       dshTotalsSynced = true
     }
     const overallCacheHitRate = !dshTotalsSynced && apiMeasuredSteps > 0 && apiMeasuredSteps < state.snapshots.length
@@ -2065,8 +2086,10 @@ export class WorkbenchEngine {
 
     return {
       model: latestModel,
+      ...formatDisplayModel(latestModel, latestProvider),
       currency: 'CNY',
       pricingLabel: pricing.label,
+      pricingSource: pricing.source,
       inputPerMillion: pricing.inputPerMillion,
       cacheReadPerMillion: pricing.cacheReadPerMillion,
       cacheWritePerMillion: pricing.cacheWritePerMillion,

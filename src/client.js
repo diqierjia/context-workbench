@@ -10,7 +10,14 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v10'
+    const STYLE_ID = 'cw-dsh-styles-v11'
+
+    const PRICING_SOURCE_LABELS = {
+      custom: '自定义单价',
+      catalog: 'models.dev',
+      builtin: '内置参考',
+      fallback: '默认估算',
+    }
 
     const SEGMENTS = [
       { key: 'system', label: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
@@ -99,8 +106,35 @@ window.__ModuleLoader__.load({
           vertical-align: 3px;
         }
         .cw-cost-note {
-          font-size: 11.5px; color: #a8a29e; margin-bottom: 20px; line-height: 1.5;
+          display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+          font-size: 11.5px; color: #78716c; margin-bottom: 16px; line-height: 1.55;
         }
+        .cw-cost-src {
+          display: inline-block; margin: 0 4px; padding: 0 6px; border-radius: 999px;
+          background: #f2f0eb; color: #57534e; font-size: 10.5px; font-weight: 500;
+        }
+        .cw-price-editor {
+          margin: -6px 0 18px; padding: 14px 16px;
+          background: #ffffff; border: 1px solid #e7e5e0; border-radius: 12px;
+          box-shadow: 0 1px 2px rgba(28,25,23,0.03);
+        }
+        .cw-price-editor-head {
+          display: flex; justify-content: space-between; align-items: center; gap: 10px;
+          margin-bottom: 10px; flex-wrap: wrap; font-size: 12.5px; font-weight: 600; color: #1c1917;
+        }
+        .cw-price-grid {
+          display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px;
+        }
+        @media (max-width: 720px) { .cw-price-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+        .cw-price-field label { display: block; font-size: 11px; color: #78716c; margin-bottom: 4px; }
+        .cw-price-field input {
+          width: 100%; padding: 6px 9px; border: 1px solid #e2dfd9; border-radius: 8px;
+          font-size: 12.5px; color: #1c1917; background: #faf9f6; outline: none;
+          font-variant-numeric: tabular-nums;
+        }
+        .cw-price-field input:focus { border-color: #0f766e; background: #ffffff; }
+        .cw-price-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .cw-price-err { font-size: 11.5px; color: #b91c1c; }
         .cw-card {
           background: #ffffff;
           border: 1px solid #eceae4;
@@ -508,6 +542,10 @@ window.__ModuleLoader__.load({
       const [stepDetail, setStepDetail] = React.useState(null)
       const [stepDetailLoading, setStepDetailLoading] = React.useState(false)
       const [expandedItems, setExpandedItems] = React.useState({})
+      const [editingPricing, setEditingPricing] = React.useState(false)
+      const [priceDraft, setPriceDraft] = React.useState({ input: '', read: '', write: '', output: '' })
+      const [priceSaving, setPriceSaving] = React.useState(false)
+      const [priceErr, setPriceErr] = React.useState(null)
 
       React.useEffect(() => {
         if (propSessionId) {
@@ -618,6 +656,73 @@ window.__ModuleLoader__.load({
         setSelectedSeg(prev => (prev === segKey ? null : segKey))
       }
 
+      const openPriceEditor = (summary) => {
+        if (!summary) return
+        setPriceDraft({
+          input: String(summary.inputPerMillion ?? ''),
+          read: String(summary.cacheReadPerMillion ?? ''),
+          write: String(summary.cacheWritePerMillion ?? summary.inputPerMillion ?? ''),
+          output: String(summary.outputPerMillion ?? ''),
+        })
+        setPriceErr(null)
+        setEditingPricing(true)
+      }
+
+      const saveCustomPrice = async (summary) => {
+        if (!summary?.pricingKey) return
+        const inputPerMillion = Number(priceDraft.input)
+        const cacheReadPerMillion = Number(priceDraft.read)
+        const cacheWritePerMillion = priceDraft.write === '' ? inputPerMillion : Number(priceDraft.write)
+        const outputPerMillion = Number(priceDraft.output)
+        if (![inputPerMillion, cacheReadPerMillion, cacheWritePerMillion, outputPerMillion].every(n => Number.isFinite(n) && n >= 0)) {
+          setPriceErr('请输入有效的非负数字')
+          return
+        }
+        setPriceSaving(true)
+        setPriceErr(null)
+        try {
+          const resp = await fetch(`${API_BASE}/pricing`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              key: summary.pricingKey,
+              label: summary.displayModel || summary.pricingLabel,
+              inputPerMillion,
+              cacheReadPerMillion,
+              cacheWritePerMillion,
+              outputPerMillion,
+            }),
+          })
+          const json = await resp.json()
+          if (!json.ok) throw new Error(json.error || '保存失败')
+          setEditingPricing(false)
+          await load()
+        } catch (err) {
+          setPriceErr(String(err?.message || err))
+        } finally {
+          setPriceSaving(false)
+        }
+      }
+
+      const resetCustomPrice = async (summary) => {
+        if (!summary?.pricingKey) return
+        setPriceSaving(true)
+        setPriceErr(null)
+        try {
+          await fetch(`${API_BASE}/pricing`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: summary.pricingKey, reset: true }),
+          })
+          setEditingPricing(false)
+          await load()
+        } catch (err) {
+          setPriceErr(String(err?.message || err))
+        } finally {
+          setPriceSaving(false)
+        }
+      }
+
       const postAction = async (path, payload) => {
         setBusy(true)
         try {
@@ -705,7 +810,82 @@ window.__ModuleLoader__.load({
 
           costSummary
             ? h('div', { className: 'cw-cost-note' },
-                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、服务端缓存失效重算”推算。`,
+                h('span', null,
+                  `计费口径（${costSummary.displayModel || costSummary.model || costSummary.pricingLabel}）`,
+                  h('span', { className: 'cw-cost-src' }, PRICING_SOURCE_LABELS[costSummary.pricingSource] || '参考价'),
+                  `：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、服务端缓存失效重算”推算。`,
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'cw-link-btn',
+                  onClick: () => (editingPricing ? setEditingPricing(false) : openPriceEditor(costSummary)),
+                }, editingPricing ? '收起单价设置' : '调整单价'),
+              )
+            : null,
+
+          editingPricing && costSummary
+            ? h('div', { className: 'cw-price-editor', 'data-pricing-editor': 'true' },
+                h('div', { className: 'cw-price-editor-head' },
+                  h('span', null, `调整「${costSummary.displayModel || costSummary.pricingKey}」单价（元 / 百万 Token）`),
+                  h('span', { className: 'cw-card-sub' }, `匹配键：${costSummary.pricingKey}`),
+                ),
+                h('div', { className: 'cw-price-grid' },
+                  h('div', { className: 'cw-price-field' },
+                    h('label', null, '未命中输入 (¥/1M)'),
+                    h('input', {
+                      type: 'number', step: '0.01', min: '0',
+                      value: priceDraft.input,
+                      onChange: (e) => setPriceDraft(prev => ({ ...prev, input: e.target.value })),
+                    }),
+                  ),
+                  h('div', { className: 'cw-price-field' },
+                    h('label', null, '缓存读取 (¥/1M)'),
+                    h('input', {
+                      type: 'number', step: '0.01', min: '0',
+                      value: priceDraft.read,
+                      onChange: (e) => setPriceDraft(prev => ({ ...prev, read: e.target.value })),
+                    }),
+                  ),
+                  h('div', { className: 'cw-price-field' },
+                    h('label', null, '缓存写入 (¥/1M)'),
+                    h('input', {
+                      type: 'number', step: '0.01', min: '0',
+                      value: priceDraft.write,
+                      onChange: (e) => setPriceDraft(prev => ({ ...prev, write: e.target.value })),
+                    }),
+                  ),
+                  h('div', { className: 'cw-price-field' },
+                    h('label', null, '输出 (¥/1M)'),
+                    h('input', {
+                      type: 'number', step: '0.01', min: '0',
+                      value: priceDraft.output,
+                      onChange: (e) => setPriceDraft(prev => ({ ...prev, output: e.target.value })),
+                    }),
+                  ),
+                ),
+                h('div', { className: 'cw-price-actions' },
+                  h('button', {
+                    type: 'button',
+                    className: 'cw-btn cw-btn-dark',
+                    disabled: priceSaving,
+                    onClick: () => saveCustomPrice(costSummary),
+                  }, priceSaving ? '保存中…' : '保存单价'),
+                  costSummary.pricingSource === 'custom'
+                    ? h('button', {
+                        type: 'button',
+                        className: 'cw-btn',
+                        disabled: priceSaving,
+                        onClick: () => resetCustomPrice(costSummary),
+                      }, '恢复自动查价')
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'cw-link-btn',
+                    disabled: priceSaving,
+                    onClick: () => setEditingPricing(false),
+                  }, '取消'),
+                  priceErr ? h('span', { className: 'cw-price-err' }, priceErr) : null,
+                ),
               )
             : null,
 

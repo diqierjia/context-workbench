@@ -1,6 +1,9 @@
+import type { PricingSource } from './pricing.js'
+
 export interface WorkbenchConfig {
   /** Sidecar directory for archive files and workbench state (never mutates DSH native session logs). */
   dataDir: string
+  enableOnlinePricing?: boolean
   /** Target context window budget in tokens (used for occupancy % and high-water warnings). */
   contextWindowTokens: number
   /** Threshold ratio (0-1) above which the usage line highlights the largest steps on the desk. */
@@ -17,6 +20,7 @@ export interface WorkbenchConfig {
 
 export const DEFAULT_CONFIG: WorkbenchConfig = {
   dataDir: '.dsh-workbench',
+  enableOnlinePricing: true,
   contextWindowTokens: 256_000,
   warnThresholdRatio: 0.70,
   compactionThresholdRatio: 0.95,
@@ -127,6 +131,7 @@ export interface DeskBreakdown {
 }
 
 export interface StepUsageMetrics {
+  pricingSource?: PricingSource
   model?: string
   provider?: string
   currency: 'CNY'
@@ -168,6 +173,9 @@ export interface TurnSnapshot {
 }
 
 export interface SessionCostSummary {
+  displayModel?: string
+  pricingKey: string
+  pricingSource: PricingSource
   model?: string
   currency: 'CNY'
   pricingLabel: string
