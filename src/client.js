@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v7'
+    const STYLE_ID = 'cw-dsh-styles-v8'
 
     const SEGMENTS = [
       { key: 'system', label: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
@@ -113,18 +113,50 @@ window.__ModuleLoader__.load({
         .cw-card-sub { font-size: 12px; color: #78716c; }
         .cw-curve-svg { width: 100%; height: auto; display: block; }
         .cw-divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
+        .cw-playbar {
+          display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+          margin-bottom: 12px; padding: 8px 12px;
+          background: #faf9f6; border: 1px solid #eceae4; border-radius: 10px;
+        }
+        .cw-play-btn {
+          display: inline-flex; align-items: center; gap: 5px;
+          border: 1px solid #1c1917; background: #1c1917; color: #faf9f6;
+          border-radius: 999px; padding: 4px 12px; font-size: 12px; font-weight: 500;
+          cursor: pointer; transition: all 0.15s ease;
+        }
+        .cw-play-btn:hover { background: #292524; }
+        .cw-play-btn:disabled { opacity: 0.45; cursor: default; }
+        .cw-step-btn {
+          border: 1px solid #e2dfd9; background: #ffffff; color: #44403c;
+          border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 500;
+          cursor: pointer; transition: all 0.15s ease;
+        }
+        .cw-step-btn:hover:not(:disabled) { border-color: #c7c2b8; color: #1c1917; background: #f5f4f0; }
+        .cw-step-btn:disabled { opacity: 0.4; cursor: default; }
+        .cw-play-slider { flex: 1; min-width: 120px; accent-color: #0f766e; cursor: pointer; }
+        .cw-play-meta {
+          font-size: 12px; color: #57534e; font-variant-numeric: tabular-nums;
+          display: inline-flex; align-items: center; gap: 6px;
+        }
+        .cw-bar-wrap { margin-bottom: 12px; }
         .cw-bar {
-          display: flex; height: 14px; border-radius: 6px;
-          overflow: hidden; margin-bottom: 12px; background: #f2f0eb;
+          position: relative; display: flex; height: 18px; border-radius: 6px;
+          overflow: hidden; background: #f2f0eb;
+          background-image: linear-gradient(to right, rgba(28,25,23,0.06) 1px, transparent 1px);
+          background-size: 25% 100%;
         }
         .cw-seg {
-          height: 100%; min-width: 8px; cursor: pointer;
+          height: 100%; flex-shrink: 0; min-width: 4px; cursor: pointer;
           border-right: 1px solid #ffffff;
-          transition: width 0.25s ease, opacity 0.15s ease, filter 0.15s ease;
+          transition: width 0.28s ease, opacity 0.15s ease, filter 0.15s ease;
         }
         .cw-seg:last-child { border-right: none; }
         .cw-seg:hover { filter: brightness(1.08); }
         .cw-seg.is-dim { opacity: 0.38; }
+        .cw-bar-scale {
+          display: flex; justify-content: space-between; align-items: center;
+          margin-top: 5px; font-size: 11px; color: #a8a29e; font-variant-numeric: tabular-nums;
+        }
         .cw-legend { display: flex; flex-wrap: wrap; gap: 14px 18px; font-size: 12px; color: #57534e; }
         .cw-seg-pills { display: flex; flex-wrap: wrap; gap: 8px; }
         .cw-seg-btn {
@@ -456,6 +488,8 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [selectedTurnIdx, setSelectedTurnIdx] = React.useState(null)
+      const [isPlaying, setIsPlaying] = React.useState(false)
+      const [playSpeed, setPlaySpeed] = React.useState(1)
       const [selectedSeg, setSelectedSeg] = React.useState(null)
       const [stepDetail, setStepDetail] = React.useState(null)
       const [stepDetailLoading, setStepDetailLoading] = React.useState(false)
@@ -506,7 +540,23 @@ window.__ModuleLoader__.load({
       const activeSnapTurn = snapsPre[activeIdxPre]?.turn ?? null
 
       React.useEffect(() => {
-        if (!selectedSeg || activeSnapTurn == null) return
+        if (!isPlaying || snapsPre.length <= 1) return
+        const delayMs = Math.max(120, Math.round(650 / playSpeed))
+        const timer = setInterval(() => {
+          setSelectedTurnIdx(prev => {
+            const curr = prev == null ? 0 : prev
+            if (curr >= snapsPre.length - 1) {
+              setIsPlaying(false)
+              return snapsPre.length - 1
+            }
+            return curr + 1
+          })
+        }, delayMs)
+        return () => clearInterval(timer)
+      }, [isPlaying, playSpeed, snapsPre.length])
+
+      React.useEffect(() => {
+        if (!selectedSeg || activeSnapTurn == null || isPlaying) return
         let cancelled = false
         setStepDetailLoading(true)
         setExpandedItems({})
@@ -522,10 +572,35 @@ window.__ModuleLoader__.load({
             if (!cancelled) setStepDetailLoading(false)
           })
         return () => { cancelled = true }
-      }, [sessionId, activeSnapTurn, selectedSeg])
+      }, [sessionId, activeSnapTurn, selectedSeg, isPlaying])
+
+      const togglePlay = () => {
+        if (snapsPre.length <= 1) return
+        if (isPlaying) {
+          setIsPlaying(false)
+          return
+        }
+        setSelectedSeg(null)
+        if (activeIdxPre >= snapsPre.length - 1) {
+          setSelectedTurnIdx(0)
+        } else {
+          setSelectedTurnIdx(activeIdxPre)
+        }
+        setIsPlaying(true)
+      }
+
+      const cycleSpeed = () => {
+        setPlaySpeed(prev => (prev === 1 ? 2 : (prev === 2 ? 4 : 1)))
+      }
+
+      const jumpToIdx = (idx) => {
+        setIsPlaying(false)
+        setSelectedTurnIdx(Math.min(Math.max(0, idx), Math.max(0, snapsPre.length - 1)))
+      }
 
       const toggleSeg = (segKey, hasValue) => {
         if (!hasValue && selectedSeg !== segKey) return
+        setIsPlaying(false)
         setSelectedSeg(prev => (prev === segKey ? null : segKey))
       }
 
@@ -616,7 +691,7 @@ window.__ModuleLoader__.load({
 
           costSummary
             ? h('div', { className: 'cw-cost-note' },
-                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
+                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、服务端缓存失效重算”推算。`,
               )
             : null,
 
@@ -633,31 +708,89 @@ window.__ModuleLoader__.load({
             h(ContextCurve, {
               snapshots: snaps,
               selectedIdx: activeIdx,
-              onSelect: (idx) => setSelectedTurnIdx(idx),
+              onSelect: (idx) => jumpToIdx(idx),
             }),
             h('div', { className: 'cw-divider' }),
-            h('div', { className: 'cw-card-head', style: { marginBottom: '10px' } },
-              h('span', { className: 'cw-card-title', style: { fontSize: '13.5px' } }, activeSnap ? `第 ${activeSnap.turn} 步内容构成` : '内容构成'),
-              h('span', { className: 'cw-card-sub' },
-                `点击折线节点切换步骤 · 合计 ${fmtK(deskTokens)} Token${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtRmb(activeUsage.actualCostCny)} / 理论 ${fmtRmb(activeUsage.baselineCostCny)}` : ''}`,
-              ),
-            ),
-            h('div', { className: 'cw-bar' },
-              breakdown && deskTokens > 0
-                ? SEGMENTS.map(seg => {
-                    const val = seg.sum(breakdown)
-                    if (val <= 0) return null
-                    const isDim = selectedSeg && selectedSeg !== seg.key
-                    return h('div', {
-                      key: seg.key,
-                      className: `cw-seg${isDim ? ' is-dim' : ''}`,
-                      title: `${seg.label}：${fmtK(val)} Token（点击查看详情）`,
-                      onClick: () => toggleSeg(seg.key, true),
-                      style: { width: `${(val / deskTokens) * 100}%`, background: seg.color },
-                    })
-                  })
-                : null,
-            ),
+            (() => {
+              const peakDeskTokens = Math.max(1000, ...snaps.map(s => s.deskTokens || 0))
+              const barScaleMax = Math.ceil((peakDeskTokens * 1.08) / 1000) * 1000
+              const prevEvCount = activeIdx > 0 ? (snaps[activeIdx - 1]?.evictedRoundsCount || 0) : 0
+              const didEvictHere = activeSnap && (activeSnap.evictedRoundsCount || 0) > prevEvCount
+              return h(React.Fragment, null,
+                h('div', { className: 'cw-card-head', style: { marginBottom: '10px' } },
+                  h('span', { className: 'cw-card-title', style: { fontSize: '13.5px', display: 'inline-flex', alignItems: 'center', gap: '8px' } },
+                    activeSnap ? `第 ${activeSnap.turn} 步内容构成` : '内容构成',
+                    didEvictHere ? h('span', { className: 'cw-pill-amber' }, '本步收走') : null,
+                  ),
+                  h('span', { className: 'cw-card-sub' },
+                    `按实际长度比例展示 · 合计 ${fmtK(deskTokens)} / 峰值 ${fmtK(peakDeskTokens)}${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtRmb(activeUsage.actualCostCny)} / 理论 ${fmtRmb(activeUsage.baselineCostCny)}` : ''}`,
+                  ),
+                ),
+                snaps.length > 1
+                  ? h('div', { className: 'cw-playbar', 'data-playback-bar': 'true' },
+                      h('button', {
+                        type: 'button',
+                        className: 'cw-play-btn',
+                        onClick: togglePlay,
+                      }, isPlaying ? '⏸ 暂停' : '▶ 播放回放'),
+                      h('button', {
+                        type: 'button',
+                        className: 'cw-step-btn',
+                        disabled: activeIdx <= 0,
+                        onClick: () => jumpToIdx(activeIdx - 1),
+                        title: '上一步',
+                      }, '‹'),
+                      h('button', {
+                        type: 'button',
+                        className: 'cw-step-btn',
+                        disabled: activeIdx >= snaps.length - 1,
+                        onClick: () => jumpToIdx(activeIdx + 1),
+                        title: '下一步',
+                      }, '›'),
+                      h('input', {
+                        type: 'range',
+                        className: 'cw-play-slider',
+                        min: 0,
+                        max: Math.max(0, snaps.length - 1),
+                        value: activeIdx,
+                        onChange: (e) => jumpToIdx(Number(e.target.value)),
+                      }),
+                      h('button', {
+                        type: 'button',
+                        className: 'cw-step-btn',
+                        onClick: cycleSpeed,
+                        title: '切换回放倍速',
+                      }, `${playSpeed}x`),
+                      h('span', { className: 'cw-play-meta' }, `第 ${activeSnap?.turn ?? 0} / ${snaps[snaps.length - 1]?.turn ?? snaps.length} 步`),
+                    )
+                  : null,
+                h('div', { className: 'cw-bar-wrap' },
+                  h('div', { className: 'cw-bar', title: `当前 ${fmtK(deskTokens)} Token（满格标尺 ${fmtK(barScaleMax)} Token）` },
+                    breakdown && deskTokens > 0
+                      ? SEGMENTS.map(seg => {
+                          const val = seg.sum(breakdown)
+                          if (val <= 0) return null
+                          const isDim = selectedSeg && selectedSeg !== seg.key
+                          return h('div', {
+                            key: seg.key,
+                            className: `cw-seg${isDim ? ' is-dim' : ''}`,
+                            title: `${seg.label}：${fmtK(val)} Token（占当前 ${Math.round((val / deskTokens) * 100)}%，点击查看详情）`,
+                            onClick: () => toggleSeg(seg.key, true),
+                            style: { width: `${Math.min(100, (val / barScaleMax) * 100)}%`, background: seg.color },
+                          })
+                        })
+                      : null,
+                  ),
+                  h('div', { className: 'cw-bar-scale' },
+                    h('span', null, '0'),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.25))),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.5))),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.75))),
+                    h('span', null, `标尺 ${fmtK(barScaleMax)}`),
+                  ),
+                ),
+              )
+            })(),
             h('div', { className: 'cw-seg-pills' },
               SEGMENTS.map(seg => {
                 const val = breakdown ? seg.sum(breakdown) : 0

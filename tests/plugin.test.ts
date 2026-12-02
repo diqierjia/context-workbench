@@ -223,7 +223,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
 
   const session = new MockDshSession('demo-sess', sessionEventHooks)
 
-  // Node 0: system prompt; Node 1: initial human task (part of #s1)
+  // Node 0: system prompt; Node 1: initial human task (step #s0)
   session.append(
     'system/message',
     { turn: 1, step: 1, message: { id: 'sys-0', role: 'system', content: [{ type: 'text', text: 'Base system prompt' }], source: { kind: 'system-prompt' } } },
@@ -255,7 +255,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.equal(preStep2.kind, 'enter')
   assert.equal(preStep2.messages.length, 1)
   const usageText2 = preStep2.messages[0].content[0].text || ''
-  assert.match(usageText2, /\[Workbench \| next #s2 \| on desk: #s1\]/)
+  assert.match(usageText2, /\[Workbench \| next #s2 \| on desk: #s0–#s1\]/)
   // Commit that usage notice onto the surface (between #s1 and #s2)
   session.append('user/message', preStep2.messages[0], { surfaceOp: 'append' })
 
@@ -315,8 +315,8 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   const derivedTexts = session.deriveMessages().map(m =>
     typeof m.content === 'string' ? m.content : m.content.map(b => b.text || '').join('\n'),
   )
-  assert.ok(!derivedTexts.some(t => t.includes('Investigate benchmark regression in sglang')), 'initial task evicted')
-  const retrievedInitial = await registeredTools.get('wb_retrieve')!.execute({ round: 1 }, { agent: { session } })
+  assert.ok(derivedTexts.some(t => t.includes('Investigate benchmark regression in sglang')), 'initial task remains on desk')
+  const retrievedInitial = await registeredTools.get('wb_retrieve')!.execute({ round: 0 }, { agent: { session } })
   assert.match(String(retrievedInitial), /Investigate benchmark regression in sglang/)
   assert.ok(derivedTexts.some(t => t.includes('[WORKBENCH NOTE ev-1 | #s1–#s2')), 'note replaced #s1-#s2')
   assert.ok(!derivedTexts.some(t => t.includes('Step 1 benchmark log')), 'step 1 noise removed from surface')
@@ -391,7 +391,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   )
   assert.equal(postCompactPreStep.kind, 'enter')
   const postCompactNotice = postCompactPreStep.messages[postCompactPreStep.messages.length - 1].content[0].text || ''
-  assert.match(postCompactNotice, /\[Workbench Archive\] Earlier steps #s1–#s3/)
+  assert.match(postCompactNotice, /\[Workbench Archive\] Earlier steps through #s3/)
   assert.ok(!postCompactNotice.includes('Benchmark finished cleanly'), 'old eviction note text must NOT be dumped verbatim after 95% compaction')
 
   // Pins still survive 95% compaction intact!
@@ -420,10 +420,16 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.ok(parsed.costSummary.actualTotalCostCny > 0)
   assert.ok(parsed.costSummary.baselineTotalCostCny >= parsed.costSummary.actualTotalCostCny)
 
+  const resRound0 = createMockRes()
+  await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/round/0'), resRound0)
+  assert.equal(resRound0.statusCode, 200)
+  assert.match(resRound0.getBody(), /Investigate benchmark regression/)
+
   const resReplay = createMockRes()
   await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/replay.html'), resReplay)
   assert.equal(resReplay.statusCode, 200)
   const replayHtml = resReplay.getBody()
+  for (const marker of ['barScaleMax', 'data-playback-bar', '播放回放']) assert.ok(replayHtml.includes(marker))
   assert.match(replayHtml, /上下文工作台 · 会话回放/)
   assert.match(replayHtml, /轮次分割（竖虚线）/)
   assert.match(replayHtml, /缓存命中率/)
@@ -459,7 +465,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.equal(step1Body.detail.segments.pin.length, 1)
   assert.equal(step1Body.detail.segments.pin[0].title, 'Benchmark header')
   assert.ok(step1Body.detail.segments.note.some((n: { tag?: string; content: string }) => n.tag === '语义便条' && n.content.includes('ev-1')))
-  assert.ok(!step1Body.detail.segments.dialog.some((d: { content: string }) => d.content.includes('Investigate benchmark regression in sglang')))
+  assert.ok(step1Body.detail.segments.dialog.some((d: { content: string }) => d.content.includes('Investigate benchmark regression in sglang')))
 
   const resStepMissing = createMockRes()
   await routeHandler(createMockReq('GET', '/api/context-workbench/session/demo-sess/step/999'), resStepMissing)
@@ -579,7 +585,7 @@ test('pricing helpers compute exact RMB cache hit rate, actual cost, counterfact
   assert.match(clientSrc, /不用工作台理论花费/)
   assert.ok(!clientSrc.includes('原始累加体积'), 'client.js should not render redundant raw volume card')
   assert.ok(!clientSrc.includes('累计收走 / 固定取回'), 'client.js should not render redundant evict/pin summary card')
-  assert.match(clientSrc, /cw-dsh-styles-v7/)
+  assert.match(clientSrc, /cw-dsh-styles-v8/)
   assert.match(clientSrc, /cw-detail-drawer/)
   assert.match(clientSrc, /\/step\//)
   assert.match(clientSrc, /对话内容/)
@@ -675,8 +681,8 @@ test('consolidates surface notes without double-counting and rejects partial ove
   }
   const evict = (from_round: number, to_round: number) => engine.evict({ sessionId: session.id, dshSession: session, from_round, to_round, title: 'summary', note: 'short summary', force: true })
   assert.equal(evict(1, 2).ok, true)
-  assert.match(engine.retrieve({ sessionId: session.id, round: 1 }).content ?? '', /Initial request preserved verbatim: αβγ\./)
-  assert.ok(!JSON.stringify(session.deriveMessages()).includes(initial))
+  assert.match(engine.retrieve({ sessionId: session.id, round: 0 }).content ?? '', /Initial request preserved verbatim: αβγ\./)
+  assert.ok(JSON.stringify(session.deriveMessages()).includes(initial))
   assert.equal(evict(3, 4).ok, true)
   const partial = evict(2, 3)
   assert.equal(partial.ok, false)
@@ -703,6 +709,24 @@ test('consolidates surface notes without double-counting and rejects partial ove
 
 test('client retains dense chart fixes', () => {
   const client = readFileSync(join(process.cwd(), 'src/client.js'), 'utf8')
-  assert.match(client, /cw-dsh-styles-v7/)
+  assert.match(client, /cw-dsh-styles-v8/)
   assert.match(client, /visibleTicks/)
+  for (const marker of ['barScaleMax', 'data-playback-bar', '播放回放']) assert.ok(client.includes(marker))
+})
+
+
+test('initial prompt is archived immediately and round zero can be pinned and evicted', () => {
+  const engine = new WorkbenchEngine({ dataDir: mkdtempSync(join(tmpdir(), 'wb-zero-')), minEvictTokens: 1 })
+  const session = new MockDshSession('zero', [(s, e) => engine.acceptSessionEvent(s, e)])
+  const initial = 'Original task: preserve αβγ verbatim.'
+  session.append('user/message', { id: 'u', role: 'user', content: [{ type: 'text', text: initial }], source: { kind: 'user' } }, { surfaceOp: 'append' })
+  assert.match(engine.buildTailUsageMessage(session.id)?.content[0].text ?? '', /next #s1 \| on desk: #s0/)
+  assert.match(readFileSync(engine.store.getRoundFilePath(session.id, 0), 'utf8'), /preserve αβγ verbatim/)
+  for (let i = 1; i <= 2; i++) session.append('assistant/message', { message: { role: 'assistant', content: `Step ${i}` } }, { surfaceOp: 'append' })
+  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 1, to_round: 1, title: 'step', note: 'note', force: true }).ok, true)
+  assert.ok(JSON.stringify(session.deriveMessages()).includes(initial))
+  assert.equal(engine.pin({ sessionId: session.id, round: 0 }).ok, true)
+  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 0, to_round: 0, title: 'task', note: 'moved on', force: true }).ok, true)
+  assert.ok(!JSON.stringify(session.deriveMessages()).includes(initial))
+  assert.ok(engine.retrieve({ sessionId: session.id, round: 0 }).content?.includes(initial))
 })

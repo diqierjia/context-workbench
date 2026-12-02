@@ -23,17 +23,17 @@ export function registerWorkbenchTools(ctx: DshContextLike, engine: WorkbenchEng
     ctx.tools.register({
       name: 'wb_evict',
       description:
-        'Move finished steps (#s1, #s2, ...) off the active desk into the permanent archive and leave a concise semantic note in their place. Works mid-task on earlier completed steps; never deletes originals.',
+        'Move the initial prompt #s0 or finished agent steps (#s1, #s2, ...) off the active desk into the permanent archive and leave a concise semantic note in their place. Works mid-task on earlier completed steps; never deletes originals.',
       parameters: {
         type: 'object',
         properties: {
           from_round: {
             type: 'integer',
-            description: 'First completed step number to evict (1-indexed, e.g. 1 for #s1).',
+            description: 'First step to evict: 0 for the initial user prompt #s0, 1 or higher for agent steps.',
           },
           to_round: {
             type: 'integer',
-            description: 'Last completed step number to evict (must be < current in-progress step).',
+            description: 'Last step to evict (0 is valid; must be less than the current in-progress step).',
           },
           title: {
             type: 'string',
@@ -86,7 +86,7 @@ export function registerWorkbenchTools(ctx: DshContextLike, engine: WorkbenchEng
         properties: {
           round: {
             type: 'integer',
-            description: 'Round number to pin from (1-indexed).',
+            description: 'Step number to pin: 0 for the initial user prompt, 1 or higher for agent steps.',
           },
           lines: {
             type: 'string',
@@ -157,7 +157,7 @@ export function registerWorkbenchTools(ctx: DshContextLike, engine: WorkbenchEng
         properties: {
           round: {
             type: 'integer',
-            description: 'Archived round number to retrieve (1-indexed).',
+            description: 'Archived step number: 0 for the initial user prompt, 1 or higher for agent steps.',
           },
           start_line: {
             type: 'integer',

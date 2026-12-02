@@ -29,13 +29,13 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, includes initial 
     { role: 'assistant', content: 'Step 3: synthesizing root cause and preparing patch.' },
   ]
 
-  // Turn 1: project & archive all 3 steps (initial task is part of #s1)
+  // Turn 1: project & archive all 3 steps (initial task is #s0)
   const proj1 = engine.projectRequest({ system: 'You are a helpful coding agent.', messages }, 'sess-1')
   assert.equal(existsSync(engine.store.getIndexPath('sess-1')), true)
   assert.equal(existsSync(engine.store.getRoundFilePath('sess-1', 1)), true)
   assert.equal(existsSync(engine.store.getRoundFilePath('sess-1', 2)), true)
   assert.equal(existsSync(engine.store.getRoundFilePath('sess-1', 3)), true)
-  assert.equal(Object.keys(engine.getOrCreateSession('sess-1').rounds).length, 3)
+  assert.equal(Object.keys(engine.getOrCreateSession('sess-1').rounds).length, 4)
   assert.ok(proj1.breakdown.totalDeskTokens > 0)
 
   // Cannot evict current active step (#s3)
@@ -88,8 +88,8 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, includes initial 
   const projectedUserTexts = (proj2.options.messages || []).map(m =>
     typeof m.content === 'string' ? m.content : m.content.map(b => b.text || '').join('\n'),
   )
-  assert.ok(!projectedUserTexts.some(t => t.includes('Initial task: investigate stream ordering bug')))
-  assert.match(engine.retrieve({ sessionId: 'sess-1', round: 1 }).content ?? '', /Initial task: investigate stream ordering bug/)
+  assert.ok(projectedUserTexts.some(t => t.includes('Initial task: investigate stream ordering bug')))
+  assert.match(engine.retrieve({ sessionId: 'sess-1', round: 0 }).content ?? '', /Initial task: investigate stream ordering bug/)
   assert.ok(projectedUserTexts.some(t => t.includes('[WORKBENCH NOTE ev-1 | #s1–#s1')))
   assert.ok(typeof proj2.options.system === 'string' && proj2.options.system.includes('Workbench Pinned Invariants'))
   assert.ok(proj2.options.system.includes('Key sglang trace lines'))
@@ -128,4 +128,24 @@ test('a pending initial or follow-up user request stays on the desk until its as
   const follow: DshMessage = { role: 'user', content: 'Follow-up pending request' }
   const p2 = engine.projectRequest({ messages: [first, { role: 'assistant', content: 'Answer' }, follow] }, 'pending')
   assert.ok(p2.options.messages?.includes(follow))
+})
+
+
+test('API cache telemetry overrides the idle heuristic when the prefix is unchanged', () => {
+  for (const [gap, read, expectedHit] of [[900, 80, true], [60, 0, false]] as const) {
+    const engine = new WorkbenchEngine({ dataDir: mkdtempSync(join(tmpdir(), 'wb-cache-')), cacheTtlSeconds: 300 })
+    const id = `cache-${gap}`
+    const opts = { messages: [{ role: 'user' as const, content: 'request' }] }
+    engine.observeLlmCall(opts, id)
+    engine.recordLlmUsage(id, { inputTokens: 100, outputTokens: 5 }, 'deepseek')
+    engine.observeLlmCall(opts, id)
+    const state = engine.getOrCreateSession(id)
+    state.snapshots[0].timestamp = '2026-01-01T00:00:00.000Z'
+    state.snapshots[1].timestamp = new Date(Date.parse(state.snapshots[0].timestamp) + gap * 1000).toISOString()
+    state.snapshots[1].cacheLikelyExpired = gap >= 300
+    const metrics = engine.recordLlmUsage(id, { inputTokens: 100 - read, cacheReadTokens: read, outputTokens: 5 }, 'deepseek')!
+    assert.equal(metrics.baselineCacheReadTokens > 0, expectedHit)
+    engine.computeCostSummary(state)
+    assert.equal(state.snapshots[1].usage!.baselineCacheReadTokens > 0, expectedHit)
+  }
 })

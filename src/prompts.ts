@@ -15,7 +15,7 @@ export function buildWorkbenchSystemPrompt(config: WorkbenchConfig): string {
     'Left in view, they keep pulling you back to old lines of thought.',
     '',
     'How it works:',
-    '- Every completed step, starting with #s1 (including the initial user request, your action and its tool results), gets a permanent step ID (`#s1`, `#s2`, …) and is archived verbatim on disk and can be evicted when no longer needed, or kept or pinned with `wb_pin` if still needed. Step IDs never shift after evictions, and nothing is ever permanently deleted.',
+    '- The initial user prompt is #s0; agent steps are #s1, #s2, … . Each gets a permanent step ID and is archived verbatim on disk and can be evicted when no longer needed, or kept or pinned with `wb_pin` if still needed. Keep #s0 by evicting from #s1 onward during the same task; evict from #s0 when moving to a new topic. Step IDs never shift after evictions, and nothing is ever permanently deleted.',
     '- Because numbering is per step, you can evict earlier finished steps mid-task during a long tool loop without waiting for the user to reply.',
     '- You have three core capabilities (4 tools):',
     `  - \`wb_evict(from_round, to_round, title, note, force?)\`: takes finished steps off your desk and leaves your semantic note in their place. To keep a step in the middle, evict around it. Under ${minEvictK} tokens it returns a reminder (with downstream cache-reset cost) first; pass \`force=true\` if you still want to clear that noise right away.`,

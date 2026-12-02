@@ -101,10 +101,31 @@ export function renderWorkbenchReplayHtml(
   .card-sub { font-size: 12px; color: #78716c; }
   svg.curve { width: 100%; height: auto; display: block; }
   .divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
-  .scrubber { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
-  .scrubber input[type=range] { flex: 1; accent-color: #0f766e; }
-  .bar { display: flex; height: 14px; border-radius: 6px; overflow: hidden; margin-bottom: 12px; background: #f2f0eb; }
-  .seg { height: 100%; min-width: 8px; cursor: pointer; border-right: 1px solid #ffffff; transition: width 0.25s ease, opacity 0.15s ease, filter 0.15s ease; }
+  .scrubber {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    margin-bottom: 12px; padding: 8px 12px;
+    background: #faf9f6; border: 1px solid #eceae4; border-radius: 10px;
+  }
+  .scrubber input[type=range] { flex: 1; min-width: 120px; accent-color: #0f766e; cursor: pointer; }
+  .play-btn {
+    border: 1px solid #1c1917; background: #1c1917; color: #faf9f6;
+    border-radius: 999px; padding: 4px 12px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .play-btn:hover { background: #292524; }
+  .step-btn {
+    border: 1px solid #e2dfd9; background: #ffffff; color: #44403c;
+    border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }
+  .step-btn:hover { border-color: #c7c2b8; color: #1c1917; background: #f5f4f0; }
+  .play-meta { font-size: 12px; color: #57534e; font-variant-numeric: tabular-nums; }
+  .bar-wrap { margin-bottom: 12px; }
+  .bar {
+    display: flex; height: 18px; border-radius: 6px; overflow: hidden; background: #f2f0eb;
+    background-image: linear-gradient(to right, rgba(28,25,23,0.06) 1px, transparent 1px);
+    background-size: 25% 100%;
+  }
+  .seg { height: 100%; flex-shrink: 0; min-width: 4px; cursor: pointer; border-right: 1px solid #ffffff; transition: width 0.28s ease, opacity 0.15s ease, filter 0.15s ease; }
+  .bar-scale { display: flex; justify-content: space-between; margin-top: 5px; font-size: 11px; color: #a8a29e; font-variant-numeric: tabular-nums; }
   .seg:last-child { border-right: none; }
   .seg:hover { filter: brightness(1.08); }
   .seg.is-dim { opacity: 0.38; }
@@ -202,10 +223,18 @@ export function renderWorkbenchReplayHtml(
       <h2 id="turnTitle" style="font-size:13.5px">内容构成</h2>
       <span class="card-sub" id="turnMeta"></span>
     </div>
-    <div class="scrubber">
+    <div class="scrubber" data-playback-bar="true">
+      <button type="button" class="play-btn" id="playBtn">▶ 播放回放</button>
+      <button type="button" class="step-btn" id="prevBtn" title="上一步">‹</button>
+      <button type="button" class="step-btn" id="nextBtn" title="下一步">›</button>
       <input id="turnSlider" type="range" min="0" max="${Math.max(0, state.snapshots.length - 1)}" value="${Math.max(0, state.snapshots.length - 1)}" />
+      <button type="button" class="step-btn" id="speedBtn" title="切换倍速">1x</button>
+      <span class="play-meta" id="playMeta"></span>
     </div>
-    <div class="bar" id="deskBar"></div>
+    <div class="bar-wrap">
+      <div class="bar" id="deskBar"></div>
+      <div class="bar-scale" id="deskBarScale"></div>
+    </div>
     <div class="seg-pills" id="deskLegend"></div>
     <div id="detailDrawerHost"></div>
   </div>
@@ -345,6 +374,7 @@ function drawCurve(activeIdx) {
   svg.innerHTML = out;
   svg.querySelectorAll('[data-turn-idx]').forEach(g => {
     g.addEventListener('click', () => {
+      stopPlay();
       const idx = Number(g.getAttribute('data-turn-idx'));
       slider.value = String(idx);
       renderTurn(idx);
@@ -381,24 +411,59 @@ function renderDetailDrawer(snap) {
   }
 }
 
+const peakDeskTokens = Math.max(1000, ...(DATA.snapshots || []).map(s => s.deskTokens || 0));
+const barScaleMax = Math.ceil((peakDeskTokens * 1.08) / 1000) * 1000;
+let playTimer = null;
+let playSpeed = 1;
+const playBtn = document.getElementById('playBtn');
+const prevBtn = document.getElementById('prevBtn');
+const nextBtn = document.getElementById('nextBtn');
+const speedBtn = document.getElementById('speedBtn');
+const playMeta = document.getElementById('playMeta');
+
+function stopPlay() {
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  if (playBtn) playBtn.textContent = '▶ 播放回放';
+}
+function startPlay() {
+  const snaps = DATA.snapshots || [];
+  if (snaps.length <= 1) return;
+  activeSegKey = null;
+  if (Number(slider.value) >= snaps.length - 1) slider.value = '0';
+  renderTurn(Number(slider.value));
+  if (playBtn) playBtn.textContent = '⏸ 暂停';
+  if (playTimer) clearInterval(playTimer);
+  playTimer = setInterval(() => {
+    const cur = Number(slider.value);
+    if (cur >= snaps.length - 1) { stopPlay(); return; }
+    slider.value = String(cur + 1);
+    renderTurn(cur + 1);
+  }, Math.max(120, Math.round(650 / playSpeed)));
+}
+
 function renderTurn(idx) {
-  const snap = DATA.snapshots[idx];
+  const snaps = DATA.snapshots || [];
+  const snap = snaps[idx];
   const bar = document.getElementById('deskBar');
+  const scaleEl = document.getElementById('deskBarScale');
   const legend = document.getElementById('deskLegend');
   const title = document.getElementById('turnTitle');
   const meta = document.getElementById('turnMeta');
   drawCurve(idx);
-  if (!snap) { title.textContent = '暂无快照'; bar.innerHTML = ''; legend.innerHTML = ''; document.getElementById('detailDrawerHost').innerHTML = ''; return; }
-  const pct = Math.round((snap.breakdown.occupancyRatio || 0) * 100);
-  title.textContent = '第 ' + snap.turn + ' 步内容构成';
+  if (!snap) { title.textContent = '暂无快照'; bar.innerHTML = ''; scaleEl.innerHTML = ''; legend.innerHTML = ''; document.getElementById('detailDrawerHost').innerHTML = ''; return; }
+  const prevEv = idx > 0 ? (snaps[idx - 1].evictedRoundsCount || 0) : 0;
+  const didEvict = (snap.evictedRoundsCount || 0) > prevEv;
+  title.innerHTML = '第 ' + snap.turn + ' 步内容构成' + (didEvict ? ' <span class="pill-amber">本步收走</span>' : '');
   const u = snap.usage;
-  meta.textContent = '合计 ' + fmtK(snap.deskTokens) + ' Token (' + pct + '%)' + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtRmb(u.actualCostCny) + ' / 理论 ' + fmtRmb(u.baselineCostCny) : '') + ' · 点击任意分类查看原文';
+  meta.textContent = '按实际长度比例展示 · 合计 ' + fmtK(snap.deskTokens) + ' / 峰值 ' + fmtK(peakDeskTokens) + (u ? ' · 缓存命中 ' + Math.round((u.cacheHitRate || 0) * 100) + '% · 实际 ' + fmtRmb(u.actualCostCny) + ' / 理论 ' + fmtRmb(u.baselineCostCny) : '');
+  if (playMeta) playMeta.textContent = '第 ' + snap.turn + ' / ' + (snaps[snaps.length - 1]?.turn || snaps.length) + ' 步';
   const denom = Math.max(1, snap.deskTokens);
   bar.innerHTML = COLORS.map(c => {
     const v = c.sum(snap.breakdown || {});
     const dim = activeSegKey && activeSegKey !== c.key ? ' is-dim' : '';
-    return v > 0 ? '<div class="seg' + dim + '" data-seg-key="' + c.key + '" title="' + c.name + '：' + fmtK(v) + '（点击查看详情）" style="width:' + (v / denom * 100).toFixed(2) + '%;background:' + c.color + '"></div>' : '';
+    return v > 0 ? '<div class="seg' + dim + '" data-seg-key="' + c.key + '" title="' + c.name + '：' + fmtK(v) + ' Token（占当前 ' + Math.round((v / denom) * 100) + '%，点击查看详情）" style="width:' + Math.min(100, (v / barScaleMax) * 100).toFixed(2) + '%;background:' + c.color + '"></div>' : '';
   }).join('');
+  scaleEl.innerHTML = '<span>0</span><span>' + fmtK(Math.round(barScaleMax * 0.25)) + '</span><span>' + fmtK(Math.round(barScaleMax * 0.5)) + '</span><span>' + fmtK(Math.round(barScaleMax * 0.75)) + '</span><span>标尺 ' + fmtK(barScaleMax) + '</span>';
   legend.innerHTML = COLORS.map(c => {
     const v = c.sum(snap.breakdown || {});
     const ratio = Math.round((v / denom) * 100);
@@ -412,6 +477,7 @@ function renderTurn(idx) {
   }).join('');
   [...bar.querySelectorAll('[data-seg-key]'), ...legend.querySelectorAll('[data-seg-key]')].forEach(el => {
     el.addEventListener('click', () => {
+      stopPlay();
       const k = el.getAttribute('data-seg-key');
       const hasVal = el.getAttribute('data-has-val') !== '0';
       if (!hasVal && activeSegKey !== k) return;
@@ -422,7 +488,15 @@ function renderTurn(idx) {
   renderDetailDrawer(snap);
 }
 const slider = document.getElementById('turnSlider');
-slider.addEventListener('input', () => renderTurn(Number(slider.value)));
+slider.addEventListener('input', () => { stopPlay(); renderTurn(Number(slider.value)); });
+if (playBtn) playBtn.addEventListener('click', () => { if (playTimer) stopPlay(); else startPlay(); });
+if (prevBtn) prevBtn.addEventListener('click', () => { stopPlay(); const n = Math.max(0, Number(slider.value) - 1); slider.value = String(n); renderTurn(n); });
+if (nextBtn) nextBtn.addEventListener('click', () => { stopPlay(); const n = Math.min(Math.max(0, (DATA.snapshots || []).length - 1), Number(slider.value) + 1); slider.value = String(n); renderTurn(n); });
+if (speedBtn) speedBtn.addEventListener('click', () => {
+  playSpeed = playSpeed === 1 ? 2 : (playSpeed === 2 ? 4 : 1);
+  speedBtn.textContent = playSpeed + 'x';
+  if (playTimer) startPlay();
+});
 renderTurn(Number(slider.value));
 
 const evEl = document.getElementById('evictionsList');

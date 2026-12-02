@@ -214,23 +214,24 @@ function extractEventMessage(session: DshSessionLike | undefined, event: DshSess
 
 /**
  * Step-granularity grouping for standalone (non-DSH-session) message arrays:
- * - Initial human user prompt(s) attach to the first assistant step.
- * - Each `assistant` message plus its following `tool` result(s) forms one step/round (#s1, #s2, ...).
+ * - Leading human messages form #s0; each assistant message and its tool results form #s1, #s2, ... .
  * - Follow-up human `user` messages (after at least one assistant step) attach to the start of the
  *   immediately following step so multi-turn ranges remain contiguous.
  */
 export function groupMessagesIntoRounds(messages: DshMessage[]): GroupedRound[] {
-  const nonSystem = messages.filter(m => m.role !== 'system' && !isWorkbenchUsageMessage(m))
+  const nonSystem = messages.filter(m => m.role !== 'system' && !isWorkbenchMessage(m))
   if (nonSystem.length === 0) return []
 
   const groups: GroupedRound[] = []
   let pendingFollowupUsers: DshMessage[] = []
   let current: DshMessage[] = []
+  let sawAssistant = false
+  let nextRound = 1
 
   const flushCurrent = () => {
     if (current.length === 0) return
     groups.push({
-      round: groups.length + 1,
+      round: nextRound++,
       messages: current,
       tokens: current.reduce((sum, m) => sum + estimateMessageTokens(m), 0),
     })
@@ -242,11 +243,19 @@ export function groupMessagesIntoRounds(messages: DshMessage[]): GroupedRound[] 
       continue
     }
     if (msg.role === 'user') {
+      if (!sawAssistant) {
+        let initial = groups.find(g => g.round === 0)
+        if (!initial) { initial = { round: 0, messages: [], tokens: 0 }; groups.push(initial) }
+        initial.messages.push(msg)
+        initial.tokens += estimateMessageTokens(msg)
+        continue
+      }
       flushCurrent()
       pendingFollowupUsers.push(msg)
       continue
     }
     if (msg.role === 'assistant') {
+      sawAssistant = true
       flushCurrent()
       current = [...pendingFollowupUsers, msg]
       pendingFollowupUsers = []
@@ -540,6 +549,16 @@ export class WorkbenchEngine {
         // Fallback when host doesn't emit turn/start between human messages
         tracker.currentTurn++
       }
+      if (!tracker.hasCompletedAnyStep) {
+        const span = tracker.roundSpans.get(0)
+        const seqs = [...(span?.seqs ?? []), event.seq]
+        tracker.roundSpans.set(0, { seqs, startSeq: seqs[0], endSeq: event.seq, turn: tracker.currentTurn || undefined })
+        const messages = tracker.roundMessages.get(0) ?? []
+        if (msg) messages.push(msg)
+        tracker.roundMessages.set(0, messages)
+        this.persistRoundFromTracker(sessionId, 0, tracker)
+        return
+      }
       tracker.pendingHumanSeqs.push(event.seq)
       if (msg) tracker.pendingHumanMessages.push(msg)
       return
@@ -775,12 +794,12 @@ export class WorkbenchEngine {
     const latestRound = this.getLatestRoundNumber(state)
     const protectedActiveRound = tracker?.inProgressRound ?? (latestRound > 0 ? latestRound : null)
 
-    if (!Number.isFinite(fromRound) || !Number.isFinite(toRound) || fromRound < 1 || toRound < fromRound) {
+    if (!Number.isFinite(fromRound) || !Number.isFinite(toRound) || fromRound < 0 || toRound < fromRound) {
       state.stats.evictRejectedCount++
       this.store.saveState(state)
       return {
         ok: false,
-        message: `Invalid step range [${input.from_round}, ${input.to_round}]. Expected 1 <= from_round <= to_round.`,
+        message: `Invalid step range [${input.from_round}, ${input.to_round}]. Expected 0 <= from_round <= to_round.`,
         largestRounds: this.getLargestActiveRounds(state),
       }
     }
@@ -790,7 +809,7 @@ export class WorkbenchEngine {
       this.store.saveState(state)
       return {
         ok: false,
-        message: `Cannot evict current active step #s${protectedActiveRound}. Evict completed steps up to #s${Math.max(1, protectedActiveRound - 1)}.`,
+        message: `Cannot evict current active step #s${protectedActiveRound}. Evict completed steps up to #s${Math.max(0, protectedActiveRound - 1)}.`,
         largestRounds: this.getLargestActiveRounds(state),
       }
     }
@@ -1185,7 +1204,7 @@ export class WorkbenchEngine {
       ? (now.getTime() - new Date(state.lastModelCallAt).getTime()) / 1000 >= this.config.cacheTtlSeconds
       : false
 
-    const nextRound = this.getLatestRoundNumber(state) + 1
+    const nextRound = Math.max(1, this.getLatestRoundNumber(state) + 1)
     const activeRounds = this.getActiveOnDeskRounds(state)
     const activeEvictions = state.evictions.filter(e => !e.compacted && !e.mergedInto)
 
@@ -1217,7 +1236,7 @@ export class WorkbenchEngine {
     const lines: string[] = []
     if (pendingCompaction) {
       lines.push(
-        `[Workbench Archive] Earlier steps #s1–#s${pendingCompaction.compactedThroughRound} (and any prior notes in that span) were compacted by 95% fallback; verbatim originals remain on disk (INDEX.md) — call wb_retrieve(round) anytime.`,
+        `[Workbench Archive] Earlier steps through #s${pendingCompaction.compactedThroughRound} (and any prior notes in that span) were compacted by 95% fallback; verbatim originals remain on disk (INDEX.md) — call wb_retrieve(round) anytime.`,
       )
       pendingCompaction.pendingNotice = false
       state.updatedAt = now.toISOString()
@@ -1803,6 +1822,17 @@ export class WorkbenchEngine {
    * Attaches real API usage (uncached input, cache read, cache write, output) to the matching
    * TurnSnapshot and computes both actual step cost and counterfactual no-workbench baseline cost.
    */
+  private isStepCacheExpired(snap: TurnSnapshot, prev: TurnSnapshot | undefined, usage?: Pick<NormalizedUsage, 'cacheReadTokens' | 'totalPromptTokens'>): boolean {
+    if (!prev) return false
+    const modified = snap.evictedRoundsCount !== prev.evictedRoundsCount || snap.pinCount !== prev.pinCount || snap.breakdown.noteTokens !== prev.breakdown.noteTokens
+    if (!modified && usage) {
+      if (usage.cacheReadTokens > 0) return false
+      if (usage.totalPromptTokens > 0) return true
+    }
+    const gapSec = (Date.parse(snap.timestamp) - Date.parse(prev.timestamp)) / 1000
+    return (Number.isFinite(gapSec) && gapSec >= this.config.cacheTtlSeconds) || snap.cacheLikelyExpired
+  }
+
   recordLlmUsage(
     sessionId: string,
     rawUsage: Record<string, unknown> | undefined,
@@ -1846,7 +1876,7 @@ export class WorkbenchEngine {
       baselinePromptTokens,
       prevBaselinePromptTokens: prevBaselinePrompt,
       outputTokens: normalized.outputTokens,
-      cacheLikelyExpired: snap.cacheLikelyExpired,
+      cacheLikelyExpired: this.isStepCacheExpired(snap, prevSnap, normalized),
       isFirstStep: idx === 0,
       pricing,
       actualUsedCacheWrite: normalized.cacheWriteTokens > 0,
@@ -1911,10 +1941,9 @@ export class WorkbenchEngine {
     let prevBaselinePrompt = 0
     for (let i = 0; i < state.snapshots.length; i++) {
       const snap = state.snapshots[i]
-      const gapSec =
-        i > 0 ? (Date.parse(snap.timestamp) - Date.parse(state.snapshots[i - 1].timestamp)) / 1000 : 0
-      const stepCacheExpired =
-        i > 0 && ((Number.isFinite(gapSec) && gapSec >= this.config.cacheTtlSeconds) || snap.cacheLikelyExpired)
+      const stepCacheExpired = this.isStepCacheExpired(
+        snap, state.snapshots[i - 1], snap.usage?.source === 'api' ? snap.usage : undefined,
+      )
 
       if (snap.usage) {
         if (snap.usage.model) latestModel = snap.usage.model
