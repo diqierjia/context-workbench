@@ -802,8 +802,8 @@ window.__ModuleLoader__.load({
               ),
               h('div', { className: 'cw-metric-s' },
                 activeUsage
-                  ? `本步理论 ${fmtRmb(activeUsage.baselineCostCny)} · 纯累加保前缀缓存`
-                  : '按纯累加保前缀缓存推算',
+                  ? `本步理论 ${fmtRmb(activeUsage.baselineCostCny)} · 扣工作台开销 · 纯累加保缓存`
+                  : '跳过纯整理步 · 扣工作台开销 · 纯累加保缓存',
               ),
             ),
           ),
@@ -813,7 +813,7 @@ window.__ModuleLoader__.load({
                 h('span', null,
                   `计费口径（${costSummary.displayModel || costSummary.model || costSummary.pricingLabel}）`,
                   h('span', { className: 'cw-cost-src' }, PRICING_SOURCE_LABELS[costSummary.pricingSource] || '参考价'),
-                  `：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、服务端缓存失效重算”推算。`,
+                  `：输入 ¥${Number(costSummary.inputPerMillion.toFixed(4))} / 缓存读 ¥${Number(costSummary.cacheReadPerMillion.toFixed(4))} / 输出 ¥${Number(costSummary.outputPerMillion.toFixed(4))}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、服务端缓存失效重算”推算。`,
                 ),
                 h('button', {
                   type: 'button',

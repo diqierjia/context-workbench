@@ -203,10 +203,10 @@ export function renderWorkbenchReplayHtml(
     <div>
       <div class="metric-k">不用工作台理论花费</div>
       <div class="metric-v">${formatRmb(baselineCost)}${costDiffPct > 0 ? `<span class="${costDiff >= 0 ? 'save-chip' : 'warn-chip'}">${costDiff >= 0 ? `实省 ${costDiffPct}%` : `多花 ${costDiffPct}%`}</span>` : ''}</div>
-      <div class="metric-s">按纯累加保前缀缓存推算</div>
+      <div class="metric-s">跳过纯整理步 · 扣工作台开销 · 纯累加保缓存</div>
     </div>
   </div>
-  ${costSummary ? `<div class="cost-note">计费口径（${escapeHtml(costSummary.displayModel || costSummary.model || costSummary.pricingLabel)} · ${costSummary.pricingSource === 'custom' ? '自定义单价' : costSummary.pricingSource === 'catalog' ? 'models.dev' : costSummary.pricingSource === 'builtin' ? '内置参考' : '默认估算'}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}。</div>` : ''}
+  ${costSummary ? `<div class="cost-note">计费口径（${escapeHtml(costSummary.displayModel || costSummary.model || costSummary.pricingLabel)} · ${costSummary.pricingSource === 'custom' ? '自定义单价' : costSummary.pricingSource === 'catalog' ? 'models.dev' : costSummary.pricingSource === 'builtin' ? '内置参考' : '默认估算'}）：输入 ¥${Number(costSummary.inputPerMillion.toFixed(4))} / 缓存读 ¥${Number(costSummary.cacheReadPerMillion.toFixed(4))} / 输出 ¥${Number(costSummary.outputPerMillion.toFixed(4))}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}。</div>` : ''}
 
   <div class="card">
     <div class="card-head">

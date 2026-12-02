@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { PricingBook, formatDisplayModel, stripModelRoutingPrefix } from '../src/pricing.js'
+import { PricingBook, formatDisplayModel, stripModelRoutingPrefix, normalizeRawUsage, computeBaselineStepCostCny } from '../src/pricing.js'
 import { WorkbenchEngine } from '../src/engine.js'
 import { handleWorkbenchRequest } from '../src/web.js'
 
@@ -37,7 +37,7 @@ test('model display and compact catalog resolution, persistence, and retry backo
     assert.equal(book.resolve(routed).inputPerMillion, 7.2)
     assert.equal(book.resolve(routed).source, 'catalog')
     const official = book.resolve('deepseek-v4.1-flash-1017')
-    assert.deepEqual([official.inputPerMillion, official.cacheReadPerMillion, official.outputPerMillion], [2.02, 0.2, 3.02])
+    assert.deepEqual([official.inputPerMillion, official.cacheReadPerMillion, official.outputPerMillion], [2.016, 0.2016, 3.024])
     assert.equal(book.resolve('qwen-plus').source, 'builtin')
     const cache = JSON.parse(readFileSync(join(dir, 'models-dev-cache.json'), 'utf8'))
     assert.equal(cache.entries.length, 3)
@@ -82,5 +82,25 @@ test('pricing endpoints reprice session immediately and retain each step model',
     const reset = (await request(engine, 'GET', `/session/${id}`)).body
     assert.equal(reset.costSummary.actualTotalCostCny, original.costSummary.actualTotalCostCny)
     assert.equal(reset.costSummary.baselineTotalCostCny, original.costSummary.baselineTotalCostCny)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+test('precise low cache rates, OpenAI nested cache, and conditional write surcharge', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-precision-'))
+  try {
+    const book = new PricingBook(dir, { fetchImpl: async () => new Response(JSON.stringify({ test: { id: 'test', name: 'Test', models: { small: { cost: { input: 1, output: 1, cache_read: 0.01 } } } } })) })
+    await book.ensureCatalogFresh()
+    assert.equal(book.resolve('small').cacheReadPerMillion, 0.072)
+    for (const raw of [ { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 70 } }, { input_tokens: 100, input_tokens_details: { cached_tokens: 70 } } ]) {
+      const usage = normalizeRawUsage(raw)!
+      assert.equal(usage.totalPromptTokens, 100)
+      assert.equal(usage.cacheReadTokens, 70)
+      assert.equal(usage.uncachedInputTokens, 30)
+    }
+    const pricing = book.resolve('claude-sonnet')
+    const args = { baselinePromptTokens: 1_000_000, prevBaselinePromptTokens: 0, outputTokens: 0, cacheLikelyExpired: false, isFirstStep: true, pricing }
+    assert.equal(computeBaselineStepCostCny({ ...args, actualUsedCacheWrite: false }).baselineCostCny, pricing.inputPerMillion)
+    assert.equal(computeBaselineStepCostCny({ ...args, actualUsedCacheWrite: true }).baselineCostCny, pricing.cacheWritePerMillion)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

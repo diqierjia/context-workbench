@@ -20,6 +20,7 @@ import {
   formatDisplayModel,
   type NormalizedUsage,
 } from './pricing.js'
+import { buildWorkbenchSystemPrompt } from './prompts.js'
 import { estimateMessageTokens, estimateTokens, extractMessageText, formatTokensK } from './tokens.js'
 import {
   DEFAULT_CONFIG,
@@ -1650,6 +1651,7 @@ export class WorkbenchEngine {
       segments,
     })
 
+    this.computeCostSummary(state, false)
     this.store.saveState(state)
     return { breakdown, snapshot }
   }
@@ -1800,7 +1802,96 @@ export class WorkbenchEngine {
     this.store.saveState(state)
   }
 
-  private readDshProjCache(sessionId: string): { totals: NormalizedUsage | null; model?: string } {
+  /** Reconstruct workbench-only output and prior self-chatter from the immutable round archives. */
+  private analyzeRoundWorkbenchMeta(sessionId: string, state: WorkbenchSessionState): void {
+    let cumulative = 0
+    const archivedUsage = new Map<number, number>()
+    for (const [index, snap] of state.snapshots.entries()) {
+      let calls: Array<{ name?: string; function?: { name?: string } }> = []
+      let text = ''
+      let results = 0
+      let resultIndex = 0
+      const rec = Object.values(state.rounds).find(r => r.round === snap.turn)
+      if (rec) {
+        try {
+          const raw = readFileSync(join(this.config.dataDir, sanitizeSessionId(sessionId), 'rounds', `s${rec.round}.txt`), 'utf8')
+          const sections = raw.split(/\n\n(?=\[(?:assistant|tool|user|tool_calls)(?::[^\]]+)?\])/)
+          for (const section of sections) {
+            if (/^\[assistant(?:[:\]])/.test(section)) {
+              const body = section.replace(/^\[[^\]]+\]\s*/, '')
+              for (const line of body.split('\n')) {
+                try {
+                  const obj = JSON.parse(line)
+                  if (obj && (obj.type === 'tool-call' || obj.type === 'tool_call')) { calls.push(obj); continue }
+                } catch { /* normal text */ }
+                text += line.trim()
+              }
+            } else if (section.startsWith('[tool_calls]')) {
+              try { const parsed = JSON.parse(section.slice('[tool_calls]'.length)); if (Array.isArray(parsed)) calls.push(...parsed) } catch { /* incomplete archive */ }
+            } else if (/^\[user(?:[:\]])/.test(section)) {
+              const body = section.replace(/^\[[^\]]+\]\s*/, '').trim()
+              if (/^\[Workbench (?:\||#s)/.test(body)) archivedUsage.set(rec.round, (archivedUsage.get(rec.round) ?? 0) + estimateTokens(body))
+            } else if (/^\[tool(?:[:\]])/.test(section)) {
+              const call = calls[resultIndex++]
+              if (/^wb_(evict|pin|unpin|retrieve)$/.test(call?.function?.name || call?.name || '')) {
+                results += estimateTokens(section.replace(/^\[[^\]]+\]\s*/, ''))
+              }
+            }
+          }
+        } catch { /* older sessions may have no archive */ }
+      }
+      // A step detail is the request before its response. If a round archive is absent,
+      // infer the response from newly appended assistant items in the next request only
+      // when the previous dialog is an unchanged prefix; otherwise do not guess.
+      if (!calls.length && index + 1 < state.snapshots.length) {
+        const before = this.store.readStepDetail(sessionId, snap.turn)
+        const after = this.store.readStepDetail(sessionId, state.snapshots[index + 1].turn)
+        const a = before?.segments.dialog ?? []
+        const b = after?.segments.dialog ?? []
+        if (before && after && a.length <= b.length && a.every((item, i) => item.tag === b[i].tag && item.content === b[i].content)) {
+          const additions = b.slice(a.length).filter(item => item.tag === '助手')
+          for (const item of additions) {
+            const parts = item.content.split(/(?=\[调用工具 [^\]]+\])/)
+            for (const part of parts) {
+              const match = /^\[调用工具 ([^\]]+)\]\s*([\s\S]*)$/.exec(part)
+              if (match) { calls.push({ name: match[1], arguments: match[2] } as { name: string }); continue }
+              for (const line of part.split('\n')) {
+                try {
+                  const obj = JSON.parse(line)
+                  if (obj && (obj.type === 'tool-call' || obj.type === 'tool_call')) { calls.push(obj); continue }
+                } catch { /* text */ }
+                text += line.trim()
+              }
+            }
+          }
+          const oldTools = before.segments.tool
+          const newTools = after.segments.tool
+          if (oldTools.length <= newTools.length && oldTools.every((item, i) => item.content === newTools[i].content)) {
+            const addedTools = newTools.slice(oldTools.length)
+            calls.forEach((call, i) => {
+              if (/^wb_(evict|pin|unpin|retrieve)$/.test(call.function?.name || call.name || '') && addedTools[i]) results += addedTools[i].tokens
+            })
+          }
+        }
+      }
+      const wbCalls = calls.filter(c => /^wb_(evict|pin|unpin|retrieve)$/.test(c.function?.name || c.name || ''))
+      const wbCallTokens = wbCalls.reduce((sum, c) => sum + estimateTokens(JSON.stringify(c)), 0)
+      if (calls.length) {
+        snap.isWorkbenchOnlyStep = wbCalls.length === calls.length && wbCalls.length > 0 && text.length === 0
+        snap.wbOutputTokensEst = wbCallTokens
+      }
+      const detail = this.store.readStepDetail(sessionId, snap.turn)
+      const system = detail?.segments.system.map(item => item.content).join('\n') || ''
+      const start = system.indexOf('## Context Workbench')
+      const protocol = start >= 0 ? system.slice(start).split(/\n(?=## (?!Context Workbench))/)[0] : ''
+      const protocolTokens = protocol ? estimateTokens(protocol) : snap.breakdown.systemTokens > 0 ? estimateTokens(buildWorkbenchSystemPrompt(this.config)) : 0
+      const evictedUsage = [...archivedUsage].reduce((sum, [round, tokens]) => sum + (state.evictions.some(e => e.evictedAtRound < snap.turn && round >= e.fromRound && round <= e.toRound) ? tokens : 0), 0)
+      snap.workbenchOverheadTokens = protocolTokens + snap.breakdown.pinTokens + snap.breakdown.usageLineTokens + snap.breakdown.retrievedTokens + cumulative + evictedUsage
+      cumulative += wbCallTokens + results
+    }
+  }
+
+  private readDshProjCache(sessionId: string): { totals: NormalizedUsage | null; model?: string; bucketCost?: number } {
     try {
       // Only use a safe filename; never allow a session ID to escape the native sessions directory.
       const file = join(dirname(this.config.dataDir), 'storages', 'session_projcache', 'sessions', `${sanitizeSessionId(sessionId)}.json`)
@@ -1809,14 +1900,42 @@ export class WorkbenchEngine {
         (typeof rows?.modelSelection?.val?.lastUsed?.model === 'string' && rows.modelSelection.val.lastUsed.model) ||
         (typeof rows?.contextTimeline?.val?.model === 'string' && rows.contextTimeline.val.model) ||
         undefined
-      const totals = rows?.tokenUsage?.val?.totals
+      let bucketCost: number | undefined
+      const bucketTotals = { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }
+      const buckets = rows?.contextTimeline?.val?.cost
+      if (buckets && typeof buckets === 'object' && !Array.isArray(buckets)) {
+        let sum = 0, count = 0, valid = true
+        for (const [provider, models] of Object.entries(buckets)) {
+          if (!models || typeof models !== 'object' || Array.isArray(models)) { valid = false; break }
+          for (const [modelName, periods] of Object.entries(models)) {
+            if (!periods || typeof periods !== 'object' || Array.isArray(periods)) { valid = false; break }
+            for (const bucket of Object.values(periods)) {
+              if (!bucket || typeof bucket !== 'object') { valid = false; break }
+              const b = bucket as Record<string, unknown>
+              const vals = [b.uncached, b.cacheRead, b.cacheWrite, b.output]
+              if (!vals.every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)) { valid = false; break }
+              const [uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens] = vals as number[]
+              const totalPromptTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens
+              bucketTotals.uncachedInputTokens += uncachedInputTokens
+              bucketTotals.cacheReadTokens += cacheReadTokens
+              bucketTotals.cacheWriteTokens += cacheWriteTokens
+              bucketTotals.outputTokens += outputTokens
+              sum += computeUsageCostCny({ uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, totalPromptTokens, cacheHitRate: 0, source: 'api' }, this.pricing.resolve(modelName, provider))
+              count++
+            }
+          }
+        }
+        if (valid && count) bucketCost = sum
+      }
+      const totals = rows?.tokenUsage?.val?.totals ?? (bucketCost !== undefined ? bucketTotals : undefined)
       const keys = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'] as const
       if (!totals || !keys.every(k => typeof totals[k] === 'number' && Number.isFinite(totals[k]) && totals[k] >= 0)) {
-        return { totals: null, model }
+        return { totals: null, model, bucketCost }
       }
       const totalPromptTokens = totals.uncachedInputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
       return {
         model,
+        bucketCost,
         totals: { ...totals, totalPromptTokens, cacheHitRate: totalPromptTokens ? totals.cacheReadTokens / totalPromptTokens : 0, source: 'api' },
       }
     } catch { return { totals: null } }
@@ -1910,14 +2029,15 @@ export class WorkbenchEngine {
     }
 
     snap.usage = metrics
+    this.computeCostSummary(state, false)
     state.updatedAt = new Date().toISOString()
     this.store.saveState(state)
     return metrics
   }
 
   /** Aggregates session-wide cache hit rate, actual cost (RMB), and counterfactual no-workbench baseline cost (RMB). */
-  computeCostSummary(state: WorkbenchSessionState): SessionCostSummary {
-    this.pruneZeroUsageRetrySnapshots(state)
+  computeCostSummary(state: WorkbenchSessionState, pruneRetries = true): SessionCostSummary {
+    if (pruneRetries) this.pruneZeroUsageRetrySnapshots(state)
     const routed = this.routedModels.get(state.sessionId)
     const projCache = this.readDshProjCache(state.sessionId)
     // Pre-resolve the session model BEFORE iterating snapshots so earlier legacy steps
@@ -1946,23 +2066,27 @@ export class WorkbenchEngine {
     let apiBaselineCost = 0
     let estimatedBaselineCost = 0
     let estPromptSum = 0
+    let estimatedWorkbenchOutput = 0
 
+    this.analyzeRoundWorkbenchMeta(state.sessionId, state)
     let prevBaselinePrompt = 0
+    let prevKeptIndex = -1
     for (let i = 0; i < state.snapshots.length; i++) {
       const snap = state.snapshots[i]
-      const stepCacheExpired = this.isStepCacheExpired(
-        snap, state.snapshots[i - 1], snap.usage?.source === 'api' ? snap.usage : undefined,
-      )
+      const prevKept = prevKeptIndex < 0 ? undefined : state.snapshots[prevKeptIndex]
+      const telemetry = snap.usage?.source === 'api' ? snap.usage : undefined
+      const modified = prevKept && (snap.evictedRoundsCount !== prevKept.evictedRoundsCount || snap.pinCount !== prevKept.pinCount || snap.breakdown.noteTokens !== prevKept.breakdown.noteTokens)
+      const gap = prevKept ? (Date.parse(snap.timestamp) - Date.parse(prevKept.timestamp)) / 1000 : 0
+      const stepCacheExpired = !prevKept ? false : telemetry?.cacheReadTokens ? false : telemetry && !modified && prevKeptIndex === i - 1 && telemetry.totalPromptTokens > 0 ? true : Number.isFinite(gap) && gap >= this.config.cacheTtlSeconds
+      const skipped = snap.isWorkbenchOnlyStep === true
+      if (!snap.usage || snap.usage.source !== 'api') estimatedWorkbenchOutput += snap.wbOutputTokensEst ?? 0
 
       if (snap.usage) {
         if (snap.usage.model && snap.usage.model !== latestModel) latestProvider = undefined
         if (snap.usage.model) latestModel = snap.usage.model
         if (snap.usage.provider) latestProvider = snap.usage.provider
         const pricing = this.pricing.resolve(snap.usage.model || latestModel, snap.usage.provider || latestProvider)
-        const basePrompt = Math.max(
-          prevBaselinePrompt,
-          snap.usage.totalPromptTokens + snap.breakdown.savedTokens,
-        )
+        const basePrompt = skipped ? prevBaselinePrompt : Math.max(0, snap.usage.totalPromptTokens + snap.breakdown.savedTokens - (snap.workbenchOverheadTokens ?? 0))
         const norm: NormalizedUsage = {
           uncachedInputTokens: snap.usage.uncachedInputTokens,
           cacheReadTokens: snap.usage.cacheReadTokens,
@@ -1975,12 +2099,13 @@ export class WorkbenchEngine {
         const baseCalc = computeBaselineStepCostCny({
           baselinePromptTokens: basePrompt,
           prevBaselinePromptTokens: prevBaselinePrompt,
-          outputTokens: snap.usage.outputTokens,
+          outputTokens: Math.max(0, snap.usage.outputTokens - (snap.wbOutputTokensEst ?? 0)),
           cacheLikelyExpired: stepCacheExpired,
-          isFirstStep: i === 0,
+          isFirstStep: !prevKept,
           pricing,
           actualUsedCacheWrite: snap.usage.cacheWriteTokens > 0,
         })
+        if (skipped) { baseCalc.baselineCostCny = 0; baseCalc.baselineCacheReadTokens = 0 }
         const stepActualCny = computeUsageCostCny(norm, pricing)
 
         // Keep snapshot usage fields fresh and consistent with current CNY pricing & real timestamp gaps
@@ -1996,6 +2121,7 @@ export class WorkbenchEngine {
         snap.usage.baselinePromptTokens = basePrompt
         snap.usage.baselineCacheReadTokens = baseCalc.baselineCacheReadTokens
         snap.usage.baselineCostCny = baseCalc.baselineCostCny
+        snap.usage.baselineSkipped = skipped
 
         totalPromptTokens += snap.usage.totalPromptTokens
         totalCacheReadTokens += snap.usage.cacheReadTokens
@@ -2017,7 +2143,7 @@ export class WorkbenchEngine {
           estPromptSum += snap.usage.totalPromptTokens
           estimatedBaselineCost += baseCalc.baselineCostCny
         }
-        prevBaselinePrompt = basePrompt
+        if (!skipped) { prevBaselinePrompt = basePrompt; prevKeptIndex = i }
       } else {
         // Graceful fallback for legacy snapshots recorded before v0.1.4 — always priced with resolved sessionPricing
         const prevDesk = i > 0 ? state.snapshots[i - 1].deskTokens : 0
@@ -2032,16 +2158,17 @@ export class WorkbenchEngine {
           cacheHitRate: snap.deskTokens > 0 ? estCacheRead / snap.deskTokens : 0,
           source: 'estimated',
         }
-        const basePrompt = Math.max(prevBaselinePrompt, snap.rawTokens)
+        const basePrompt = skipped ? prevBaselinePrompt : Math.max(0, snap.deskTokens + snap.breakdown.savedTokens - (snap.workbenchOverheadTokens ?? 0))
         const baseCalc = computeBaselineStepCostCny({
           baselinePromptTokens: basePrompt,
           prevBaselinePromptTokens: prevBaselinePrompt,
           outputTokens: 0,
           cacheLikelyExpired: stepCacheExpired,
-          isFirstStep: i === 0,
+          isFirstStep: !prevKept,
           pricing: sessionPricing,
           actualUsedCacheWrite: false,
         })
+        if (skipped) { baseCalc.baselineCostCny = 0; baseCalc.baselineCacheReadTokens = 0 }
         estPromptSum += estUsage.totalPromptTokens
         estimatedBaselineCost += baseCalc.baselineCostCny
         totalPromptTokens += estUsage.totalPromptTokens
@@ -2049,7 +2176,7 @@ export class WorkbenchEngine {
         totalUncachedInputTokens += estUsage.uncachedInputTokens
         actualTotalCostCny += computeUsageCostCny(estUsage, sessionPricing)
         baselineTotalCostCny += baseCalc.baselineCostCny
-        prevBaselinePrompt = basePrompt
+        if (!skipped) { prevBaselinePrompt = basePrompt; prevKeptIndex = i }
       }
     }
 
@@ -2057,13 +2184,9 @@ export class WorkbenchEngine {
     let dshTotalsSynced = false
     const native = apiMeasuredSteps < state.snapshots.length ? projCache.totals : null
     if (native && native.totalPromptTokens > 0) {
-      const scale =
-        estPromptSum > 0
-          ? Math.min(2.5, Math.max(0.5, Math.max(0, native.totalPromptTokens - apiPromptSum) / estPromptSum))
-          : 1
-      const missingOutputTokens = Math.max(0, native.outputTokens - apiOutputSum)
+      const missingOutputTokens = Math.max(0, native.outputTokens - apiOutputSum - estimatedWorkbenchOutput)
       const missingOutputCost = (missingOutputTokens * pricing.outputPerMillion) / 1_000_000
-      baselineTotalCostCny = apiBaselineCost + estimatedBaselineCost * scale + missingOutputCost
+      baselineTotalCostCny = apiBaselineCost + estimatedBaselineCost + missingOutputCost
       totalPromptTokens = native.totalPromptTokens
       totalCacheReadTokens = native.cacheReadTokens
       totalCacheWriteTokens = native.cacheWriteTokens
@@ -2076,6 +2199,7 @@ export class WorkbenchEngine {
         cacheWriteTokens: Math.max(0, native.cacheWriteTokens - apiWriteSum),
         outputTokens: Math.max(0, native.outputTokens - apiOutputSum),
       }, pricing)
+      if (projCache.bucketCost !== undefined) actualTotalCostCny = projCache.bucketCost
       dshTotalsSynced = true
     }
     const overallCacheHitRate = !dshTotalsSynced && apiMeasuredSteps > 0 && apiMeasuredSteps < state.snapshots.length

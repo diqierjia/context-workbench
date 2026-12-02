@@ -734,3 +734,105 @@ test('initial prompt is archived immediately and round zero can be pinned and ev
   assert.ok(!JSON.stringify(session.deriveMessages()).includes(initial))
   assert.ok(engine.retrieve({ sessionId: session.id, round: 0 }).content?.includes(initial))
 })
+
+test('counterfactual skips pure workbench actions, removes overhead and keeps the last business cache clock', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-baseline-v2-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: dir, enableOnlinePricing: false, cacheTtlSeconds: 300 })
+    const id = 'v2'
+    const opts = { messages: [{ role: 'user', content: 'hello' }] } as DshGenerateOptions
+    for (let i = 0; i < 3; i++) {
+      engine.observeLlmCall(opts, id)
+      engine.recordLlmUsage(id, { inputTokens: i === 2 ? 600 : 1000, outputTokens: 100 }, 'deepseek')
+    }
+    const state = engine.getOrCreateSession(id)
+    state.snapshots[0].timestamp = '2026-01-01T00:00:00Z'
+    state.snapshots[1].timestamp = '2026-01-01T00:04:00Z'
+    state.snapshots[2].timestamp = '2026-01-01T00:06:00Z'
+    state.snapshots[2].breakdown.pinTokens = 20
+    state.snapshots[2].breakdown.usageLineTokens = 10
+    state.snapshots[2].breakdown.retrievedTokens = 50
+    const store = new SidecarArchiveStore(dir)
+    const raw = '=== Step #s2 ===\n\n[assistant]\n{"type":"tool-call","name":"wb_evict","arguments":"{}"}\n\n[tool]\nok'
+    const file = store.writeRoundArchive(id, 2, raw)
+    state.rounds[2] = { round: 2, createdAt: '', messageCount: 2, tokens: 0, roleSummary: 'assistant→tool', ...file, preview: '' }
+    engine.computeCostSummary(state)
+    const [first, skipped, last] = state.snapshots
+    assert.equal(skipped.isWorkbenchOnlyStep, true)
+    assert.equal(skipped.usage!.baselineSkipped, true)
+    assert.equal(skipped.usage!.baselineCostCny, 0)
+    assert.ok(skipped.usage!.actualCostCny > 0)
+    assert.equal(skipped.usage!.baselinePromptTokens, first.usage!.baselinePromptTokens)
+    assert.equal(last.usage!.baselineCacheReadTokens, 0)
+    assert.ok(last.usage!.baselinePromptTokens < first.usage!.baselinePromptTokens)
+    assert.ok(last.workbenchOverheadTokens! > 80)
+    assert.equal(last.usage!.baselinePromptTokens, 600 - last.workbenchOverheadTokens!)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('native multi-model buckets use each model rate', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-multi-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: join(root, 'context-workbench'), enableOnlinePricing: false })
+    const id = 'multi'
+    engine.observeLlmCall({ messages: [{ role: 'user', content: 'hello' }] } as DshGenerateOptions, id)
+    const dir = join(root, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(dir, { recursive: true })
+    const bucket = { uncached: 1_000_000, cacheRead: 0, cacheWrite: 0, output: 0 }
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ record: { rows: {
+      tokenUsage: { val: { totals: { uncachedInputTokens: 2_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 } } },
+      contextTimeline: { val: { cost: { deepseek: { deepseek: { peak: bucket } }, anthropic: { 'claude-sonnet': { off: bucket } } } } },
+    } } }))
+    const summary = engine.computeCostSummary(engine.getOrCreateSession(id))
+    assert.ok(Math.abs(summary.actualTotalCostCny - (2 + 21.6)) < 1e-9)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('mixed workbench and business tools retain the step and subtract workbench output', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-mixed-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: dir, enableOnlinePricing: false })
+    const id = 'mixed'
+    engine.observeLlmCall({ messages: [{ role: 'user', content: 'x' }] } as DshGenerateOptions, id)
+    engine.recordLlmUsage(id, { inputTokens: 1000, outputTokens: 300 }, 'deepseek')
+    const state = engine.getOrCreateSession(id)
+    const archive = ['=== Step #s1 ===', '', '[assistant]', '{"type":"tool-call","name":"wb_pin","arguments":"{}"}', '{"type":"tool-call","name":"read","arguments":"{}"}', '', '[tool]', 'pinned', '', '[tool]', 'business result'].join('\n')
+    const info = new SidecarArchiveStore(dir).writeRoundArchive(id, 1, archive)
+    state.rounds[1] = { round: 1, createdAt: '', messageCount: 3, tokens: 0, roleSummary: 'assistant→tool', ...info, preview: '' }
+    engine.computeCostSummary(state)
+    const snap = state.snapshots[0]
+    assert.equal(snap.isWorkbenchOnlyStep, false)
+    assert.equal(snap.usage!.baselineSkipped, false)
+    assert.ok(snap.wbOutputTokensEst! > 0)
+    const expected = computeBaselineStepCostCny({ baselinePromptTokens: snap.usage!.baselinePromptTokens, prevBaselinePromptTokens: 0, outputTokens: 300 - snap.wbOutputTokensEst!, cacheLikelyExpired: false, isFirstStep: true, pricing: resolveModelPricing('deepseek'), actualUsedCacheWrite: false })
+    assert.ok(Math.abs(snap.usage!.baselineCostCny - expected.baselineCostCny) < 1e-12)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('step details recover an unarchived pure workbench response only from an unchanged dialog prefix', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-detail-fallback-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: dir, enableOnlinePricing: false })
+    const id = 'fallback'
+    const opts = { messages: [{ role: 'user', content: 'hello' }] } as DshGenerateOptions
+    engine.observeLlmCall(opts, id)
+    engine.recordLlmUsage(id, { inputTokens: 1000, outputTokens: 20 }, 'deepseek')
+    engine.observeLlmCall(opts, id)
+    engine.recordLlmUsage(id, { inputTokens: 1100, outputTokens: 20 }, 'deepseek')
+    const store = new SidecarArchiveStore(dir)
+    const detail = store.readStepDetail(id, 2)!
+    detail.segments.dialog.push({ title: '助手回复', tag: '助手', tokens: 10, content: '[调用工具 wb_pin]\n{"round":1}' })
+    detail.segments.tool.push({ title: '工具输出 · wb_pin', tag: '工具输出', tokens: 10, content: 'pinned' })
+    store.writeStepDetail(id, 2, detail)
+    const state = engine.getOrCreateSession(id)
+    engine.computeCostSummary(state)
+    assert.equal(state.snapshots[0].isWorkbenchOnlyStep, true)
+    assert.equal(state.snapshots[0].usage!.baselineCostCny, 0)
+    assert.ok(state.snapshots[1].workbenchOverheadTokens! >= 10)
+    detail.segments.dialog[0].content = 'different prefix'
+    store.writeStepDetail(id, 2, detail)
+    delete state.snapshots[0].isWorkbenchOnlyStep
+    engine.computeCostSummary(state)
+    assert.equal(state.snapshots[0].isWorkbenchOnlyStep, undefined)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

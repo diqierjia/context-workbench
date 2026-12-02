@@ -39,7 +39,7 @@ export interface NormalizedUsage {
 }
 
 function usdToCny(usd: number): number {
-  return Math.round(usd * USD_TO_CNY * 100) / 100
+  return Math.round(usd * USD_TO_CNY * 1e6) / 1e6
 }
 
 const PRICING_RULES: Array<{ match: RegExp; pricing: ModelPricing }> = [
@@ -421,13 +421,13 @@ export function normalizeRawUsage(raw: Record<string, unknown> | undefined): Nor
 
   // Fallback for Anthropic / OpenAI snake_case payloads
   const snakeInput = finiteNonNeg(raw.input_tokens) ?? finiteNonNeg(raw.prompt_tokens)
-  const snakeCacheRead = finiteNonNeg(raw.cache_read_input_tokens) ?? finiteNonNeg(raw.cached_tokens) ?? 0
+  const snakeCacheRead = finiteNonNeg(raw.cache_read_input_tokens) ?? finiteNonNeg(raw.cached_tokens) ?? finiteNonNeg((raw.prompt_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ?? finiteNonNeg((raw.input_tokens_details as Record<string, unknown> | undefined)?.cached_tokens) ?? 0
   const snakeCacheWrite = finiteNonNeg(raw.cache_creation_input_tokens) ?? 0
   const snakeOutput = finiteNonNeg(raw.output_tokens) ?? finiteNonNeg(raw.completion_tokens) ?? 0
 
   if (snakeInput !== null) {
     // OpenAI prompt_tokens includes cached_tokens; Anthropic input_tokens excludes cache_read/cache_creation
-    const isOpenAiPrompt = raw.prompt_tokens !== undefined && raw.input_tokens === undefined
+    const isOpenAiPrompt = (raw.prompt_tokens !== undefined && raw.input_tokens === undefined) || raw.input_tokens_details !== undefined
     const uncachedInputTokens = isOpenAiPrompt
       ? Math.max(0, snakeInput - snakeCacheRead - snakeCacheWrite)
       : snakeInput
@@ -489,7 +489,7 @@ export function computeBaselineStepCostCny(params: {
   const cacheHit = !isFirstStep && !cacheLikelyExpired ? Math.min(baselinePromptTokens, prevBaselinePromptTokens) : 0
   const freshTokens = Math.max(0, baselinePromptTokens - cacheHit)
   const freshRate =
-    actualUsedCacheWrite || pricing.usesCacheWriteSurcharge
+    actualUsedCacheWrite
       ? pricing.cacheWritePerMillion
       : pricing.inputPerMillion
 

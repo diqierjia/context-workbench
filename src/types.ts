@@ -150,6 +150,7 @@ export interface StepUsageMetrics {
   baselinePromptTokens: number
   baselineCacheReadTokens: number
   baselineCostCny: number
+  baselineSkipped?: boolean
   source: 'api' | 'estimated'
 }
 
@@ -166,6 +167,9 @@ export interface TurnSnapshot {
   cacheLikelyExpired: boolean
   breakdown: DeskBreakdown
   usage?: StepUsageMetrics
+  isWorkbenchOnlyStep?: boolean
+  workbenchOverheadTokens?: number
+  wbOutputTokensEst?: number
   action?: {
     kind: 'evict' | 'pin' | 'unpin' | 'retrieve' | 'compact' | 'turn'
     summary: string
