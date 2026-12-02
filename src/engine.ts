@@ -214,7 +214,7 @@ function extractEventMessage(session: DshSessionLike | undefined, event: DshSess
 
 /**
  * Step-granularity grouping for standalone (non-DSH-session) message arrays:
- * - Initial human user prompt(s) before the first assistant message stay protected as task prompt.
+ * - Initial human user prompt(s) attach to the first assistant step.
  * - Each `assistant` message plus its following `tool` result(s) forms one step/round (#s1, #s2, ...).
  * - Follow-up human `user` messages (after at least one assistant step) attach to the start of the
  *   immediately following step so multi-turn ranges remain contiguous.
@@ -224,7 +224,6 @@ export function groupMessagesIntoRounds(messages: DshMessage[]): GroupedRound[] 
   if (nonSystem.length === 0) return []
 
   const groups: GroupedRound[] = []
-  let seenAssistant = false
   let pendingFollowupUsers: DshMessage[] = []
   let current: DshMessage[] = []
 
@@ -243,17 +242,12 @@ export function groupMessagesIntoRounds(messages: DshMessage[]): GroupedRound[] 
       continue
     }
     if (msg.role === 'user') {
-      if (!seenAssistant) {
-        // Initial task prompt stays outside #s1..#sN (protected on desk)
-        continue
-      }
       flushCurrent()
       pendingFollowupUsers.push(msg)
       continue
     }
     if (msg.role === 'assistant') {
       flushCurrent()
-      seenAssistant = true
       current = [...pendingFollowupUsers, msg]
       pendingFollowupUsers = []
       continue
@@ -262,7 +256,6 @@ export function groupMessagesIntoRounds(messages: DshMessage[]): GroupedRound[] 
       if (current.length > 0) {
         current.push(msg)
       } else {
-        seenAssistant = true
         current = [...pendingFollowupUsers, msg]
         pendingFollowupUsers = []
       }
@@ -541,14 +534,9 @@ export class WorkbenchEngine {
 
     if (event.type === 'user/message') {
       if (isWorkbenchMessage(msg)) return
-      // Initial task prompt (before first assistant step) stays protected outside #s1..#sN
-      if (!tracker.hasCompletedAnyStep) {
-        if (tracker.currentTurn === 0) tracker.currentTurn = 1
-        return
-      }
       if (tracker.currentTurn === 0) {
-        tracker.currentTurn = 2
-      } else if (tracker.inProgressRound === null && tracker.pendingHumanSeqs.length === 0 && tracker.currentStepInTurn === 0) {
+        tracker.currentTurn = tracker.hasCompletedAnyStep ? 2 : 1
+      } else if (tracker.hasCompletedAnyStep && tracker.inProgressRound === null && tracker.pendingHumanSeqs.length === 0 && tracker.currentStepInTurn === 0) {
         // Fallback when host doesn't emit turn/start between human messages
         tracker.currentTurn++
       }
@@ -655,6 +643,7 @@ export class WorkbenchEngine {
     // 1. Mark eviction notes whose noteSeq was shadowed by compaction (allows old notes to be compacted!)
     const evictedRoundsAlreadyCounted = new Set<number>()
     for (const ev of state.evictions) {
+      if (ev.mergedInto) continue
       if (ev.compacted) {
         for (let r = ev.fromRound; r <= ev.toRound; r++) evictedRoundsAlreadyCounted.add(r)
         continue
@@ -757,7 +746,7 @@ export class WorkbenchEngine {
   }
 
   private isRoundEvicted(state: WorkbenchSessionState, round: number): boolean {
-    return state.evictions.some(e => round >= e.fromRound && round <= e.toRound)
+    return state.evictions.some(e => !e.compacted && !e.mergedInto && round >= e.fromRound && round <= e.toRound)
   }
 
   private getActiveOnDeskRounds(state: WorkbenchSessionState): RoundRecord[] {
@@ -806,17 +795,31 @@ export class WorkbenchEngine {
       }
     }
 
-    const overlapping = state.evictions.find(e => !(toRound < e.fromRound || fromRound > e.toRound))
-    if (overlapping) {
+    const overlapping = state.evictions.filter(e => !e.compacted && !e.mergedInto && !(toRound < e.fromRound || fromRound > e.toRound))
+    const partial = overlapping.filter(e => e.fromRound < fromRound || e.toRound > toRound)
+    if (partial.length > 0) {
+      // Expand transitively so the suggestion does not partially overlap another active note.
+      let lo = fromRound, hi = toRound
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const e of state.evictions.filter(e => !e.compacted && !e.mergedInto)) {
+          if (!(hi < e.fromRound || lo > e.toRound) && (e.fromRound < lo || e.toRound > hi)) {
+            lo = Math.min(lo, e.fromRound); hi = Math.max(hi, e.toRound); changed = true
+          }
+        }
+      }
       state.stats.evictRejectedCount++
       this.store.saveState(state)
+      const e = partial[0]
       return {
         ok: false,
-        message: `Range #s${fromRound}–#s${toRound} overlaps existing eviction ${overlapping.id} (#s${overlapping.fromRound}–#s${overlapping.toRound}). Evict around it instead.`,
+        message: `Range #s${fromRound}–#s${toRound} partially overlaps ${e.id} (#s${e.fromRound}–#s${e.toRound}). Expand your range to #s${lo}–#s${hi} to merge the notes cleanly.`,
         largestRounds: this.getLargestActiveRounds(state),
       }
     }
 
+    let deskReplacedTokens = overlapping.reduce((sum, e) => sum + e.noteTokens, 0)
     let originalTokens = 0
     const archiveFiles: string[] = []
     let minSeq: number | undefined
@@ -845,6 +848,8 @@ export class WorkbenchEngine {
       }
       originalTokens += rec.tokens
       archiveFiles.push(rec.archiveFile)
+      if (overlapping.some(e => r >= e.fromRound && r <= e.toRound)) continue
+      deskReplacedTokens += rec.tokens
       const span = tracker?.roundSpans.get(r)
       const seqs = span?.seqs ?? rec.seqs
       const sSeq = rec.startSeq ?? span?.startSeq ?? seqs?.[0]
@@ -858,6 +863,31 @@ export class WorkbenchEngine {
       }
     }
 
+    for (const ev of overlapping) {
+      if (ev.noteSeq === undefined && liveSession?.append) {
+        return { ok: false, message: `Refused: active note ${ev.id} has no surface sequence; cannot safely consolidate it.` }
+      }
+      if (ev.noteSeq !== undefined) fallbackSeqs.push(ev.noteSeq)
+    }
+    if (liveSession?.surface && Array.isArray(liveSession.surface.nodes) && fallbackSeqs.length > 0) {
+      const nodes = liveSession.surface.nodes
+      const indices = fallbackSeqs.map(q => nodes.indexOf(q))
+      if (indices.some(i => i < 0)) {
+        return { ok: false, message: `Refused: some steps or notes in #s${fromRound}–#s${toRound} are no longer on the live surface.` }
+      }
+      const start = Math.min(...indices), end = Math.max(...indices)
+      const selected = new Set(fallbackSeqs)
+      // Other active rounds and notes must never be swept into the replacement.
+      const foreign = Object.values(state.rounds).filter(rec => !rec.compacted && !this.isRoundEvicted(state, rec.round) && (rec.round < fromRound || rec.round > toRound)).flatMap(rec => rec.seqs ?? [])
+        .concat(state.evictions.filter(e => !e.compacted && !e.mergedInto && !overlapping.includes(e)).flatMap(e => e.noteSeq === undefined ? [] : [e.noteSeq]))
+      if (foreign.some(q => !selected.has(q) && nodes.indexOf(q) >= start && nodes.indexOf(q) <= end)) {
+        return { ok: false, message: `Refused: range #s${fromRound}–#s${toRound} is not contiguous on the live surface.` }
+      }
+      minSeq = nodes[start]; maxSeq = nodes[end]
+    } else if (overlapping.length > 0 && fallbackSeqs.length > 0) {
+      minSeq = Math.min(...fallbackSeqs); maxSeq = Math.max(...fallbackSeqs)
+    }
+
     let tokensAfterEvict = 0
     for (const rec of this.getActiveOnDeskRounds(state)) {
       if (rec.round > toRound) {
@@ -865,12 +895,12 @@ export class WorkbenchEngine {
       }
     }
 
-    if (originalTokens < this.config.minEvictTokens && !input.force) {
+    if (deskReplacedTokens < this.config.minEvictTokens && !input.force) {
       state.stats.evictRejectedCount++
       this.store.saveState(state)
       return {
         ok: false,
-        message: `Reminder: #s${fromRound}–#s${toRound} is only ${originalTokens} tokens (recommended minimum ${this.config.minEvictTokens}), and evicting it will reset ~${tokensAfterEvict} tokens of downstream prompt cache. Prefer batching more steps — or if you still want to remove this noise now, call wb_evict again with force=true.`,
+        message: `Reminder: #s${fromRound}–#s${toRound} is only ${deskReplacedTokens} tokens (recommended minimum ${this.config.minEvictTokens}), and evicting it will reset ~${tokensAfterEvict} tokens of downstream prompt cache. Prefer batching more steps — or if you still want to remove this noise now, call wb_evict again with force=true.`,
         largestRounds: this.getLargestActiveRounds(state),
       }
     }
@@ -907,7 +937,7 @@ export class WorkbenchEngine {
     let surfaceApplied = false
     let noteSeq: number | undefined
 
-    if (liveSession?.append && minSeq !== undefined && maxSeq !== undefined && minSeq <= maxSeq) {
+    if (liveSession?.append && minSeq !== undefined && maxSeq !== undefined) {
       let sourceEventSeqs: number[]
       if (liveSession.surface && Array.isArray(liveSession.surface.nodes)) {
         const nodes = liveSession.surface.nodes
@@ -998,15 +1028,18 @@ export class WorkbenchEngine {
       noteSeq,
     }
 
+    for (const ev of overlapping) ev.mergedInto = noteId
     state.evictions.push(evictNote)
     state.stats.evictCount++
-    state.stats.evictTokensSaved += Math.max(0, originalTokens - noteTokens)
+    state.stats.evictTokensSaved += Math.max(0, deskReplacedTokens - noteTokens)
     state.updatedAt = nowIso
     this.store.saveState(state)
 
     return {
       ok: true,
-      message: `Evicted #s${fromRound}–#s${toRound} as ${noteId} ("${title}"): ${originalTokens} -> ${noteTokens} tok (saved ${Math.max(0, originalTokens - noteTokens)} tok/step; archive: ${archiveFiles.join(', ')}).`,
+      message: overlapping.length > 0
+        ? `Consolidated #s${fromRound}–#s${toRound} (merged ${overlapping.map(e => e.id).join(', ')}) into ${noteId}: ${deskReplacedTokens} -> ${noteTokens} tok (net saved ${Math.max(0, deskReplacedTokens - noteTokens)} tok on desk). Original rounds remain archived.`
+        : `Evicted #s${fromRound}–#s${toRound} as ${noteId} ("${title}"): ${deskReplacedTokens} -> ${noteTokens} tok (saved ${Math.max(0, deskReplacedTokens - noteTokens)} tok/step; archive: ${archiveFiles.join(', ')}).`,
       note: evictNote,
       largestRounds: this.getLargestActiveRounds(state),
     }
@@ -1154,7 +1187,7 @@ export class WorkbenchEngine {
 
     const nextRound = this.getLatestRoundNumber(state) + 1
     const activeRounds = this.getActiveOnDeskRounds(state)
-    const activeEvictions = state.evictions.filter(e => !e.compacted)
+    const activeEvictions = state.evictions.filter(e => !e.compacted && !e.mergedInto)
 
     let estimatedDeskTokens = 0
     if (dshSession?.deriveMessages) {
@@ -1473,7 +1506,7 @@ export class WorkbenchEngine {
       retrievedTokens +
       usageLineTokens
 
-    const activeEvictions = state.evictions.filter(e => !e.compacted)
+    const activeEvictions = state.evictions.filter(e => !e.compacted && !e.mergedInto)
     const evictionNetSaved = activeEvictions.reduce(
       (sum, e) => sum + Math.max(0, e.originalTokens - e.noteTokens),
       0,
@@ -1574,7 +1607,7 @@ export class WorkbenchEngine {
       timestamp: nowIso,
       deskTokens: totalDeskTokens,
       rawTokens: rawUnprojectedTokens,
-      evictedRoundsCount: state.evictions.reduce((s, e) => s + (e.toRound - e.fromRound + 1), 0),
+      evictedRoundsCount: state.evictions.filter(e => !e.mergedInto).reduce((s, e) => s + (e.toRound - e.fromRound + 1), 0),
       pinCount: state.pins.length,
       cacheLikelyExpired,
       breakdown,
@@ -1638,7 +1671,7 @@ export class WorkbenchEngine {
     }
     if (snap.breakdown.noteTokens + snap.breakdown.usageLineTokens > 0) {
       for (const ev of state.evictions) {
-        if (ev.evictedAtRound < turn && !ev.compacted) {
+        if (ev.evictedAtRound < turn && !ev.compacted && !ev.mergedInto) {
           fallbackSegments.note.push({
             title: `语义便条 ${ev.id} · ${ev.title}`,
             subtitle: `第 ${ev.fromRound}–${ev.toRound} 步`,
@@ -2069,16 +2102,9 @@ export class WorkbenchEngine {
       }
     }
 
-    // 2. Project messages: keep initial task prompt(s) before first assistant step, replace evicted steps with notes
-    const activeEvictions = state.evictions.filter(e => !e.compacted)
+    // 2. Replace evicted steps, including the initial request, with notes.
+    const activeEvictions = state.evictions.filter(e => !e.compacted && !e.mergedInto)
     const projectedMessages: DshMessage[] = [...systemMessages]
-    const nonSystem = rawMessages.filter(m => m.role !== 'system' && !isWorkbenchUsageMessage(m))
-    for (const msg of nonSystem) {
-      if (msg.role === 'assistant' || msg.role === 'tool') break
-      if (msg.role === 'user' && !isWorkbenchEvictNoteMessage(msg)) {
-        projectedMessages.push(msg)
-      }
-    }
 
     const emittedEvictionIds = new Set<string>()
     for (const grp of groupedRounds) {
@@ -2097,6 +2123,15 @@ export class WorkbenchEngine {
         continue
       }
       for (const msg of grp.messages) {
+        projectedMessages.push(msg)
+      }
+    }
+
+    // A new human request has no step until the next assistant message arrives.
+    // Keep it visible in the request instead of dropping it during grouping.
+    const groupedMessages = new Set(groupedRounds.flatMap(grp => grp.messages))
+    for (const msg of rawMessages) {
+      if (msg.role === 'user' && !groupedMessages.has(msg) && !isWorkbenchUsageMessage(msg) && !isWorkbenchEvictNoteMessage(msg)) {
         projectedMessages.push(msg)
       }
     }

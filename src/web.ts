@@ -55,7 +55,7 @@ export async function handleWorkbenchRequest(
         sessionId: s.sessionId,
         updatedAt: s.updatedAt,
         roundCount: Object.keys(s.rounds).length,
-        evictionCount: s.evictions.filter(e => !e.compacted).length,
+        evictionCount: s.evictions.filter(e => !e.compacted && !e.mergedInto).length,
         pinCount: s.pins.length,
         deskTokens: latest?.deskTokens ?? 0,
         rawTokens: latest?.rawTokens ?? 0,

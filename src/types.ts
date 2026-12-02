@@ -63,6 +63,8 @@ export interface EvictNote {
   noteSeq?: number
   /** True if a later 95% fallback compaction compacted this note along with older history. */
   compacted?: boolean
+  /** ID of the active or later note that consolidated this note. */
+  mergedInto?: string
 }
 
 export interface PinBlock {

@@ -146,7 +146,7 @@ export class SidecarArchiveStore {
   }
 
   private writeIndex(state: WorkbenchSessionState): void {
-    const activeEvictions = state.evictions.filter(e => !e.compacted)
+    const activeEvictions = state.evictions.filter(e => !e.compacted && !e.mergedInto)
     const lines: string[] = [
       `# Context Workbench Archive Index`,
       ``,
@@ -164,7 +164,7 @@ export class SidecarArchiveStore {
     const roundNums = Object.keys(state.rounds).map(Number).sort((a, b) => a - b)
     for (const r of roundNums) {
       const rec = state.rounds[r]
-      const ev = state.evictions.find(e => r >= e.fromRound && r <= e.toRound)
+      const ev = activeEvictions.find(e => r >= e.fromRound && r <= e.toRound)
       const status = rec.compacted
         ? 'compacted'
         : ev
@@ -177,7 +177,7 @@ export class SidecarArchiveStore {
     if (state.evictions.length > 0) {
       lines.push('', '## Eviction Notes')
       for (const ev of state.evictions) {
-        const tag = ev.compacted ? '[COMPACTED] ' : ''
+        const tag = ev.mergedInto ? `[MERGED INTO ${ev.mergedInto}] ` : ev.compacted ? '[COMPACTED] ' : ''
         lines.push(`- **${ev.id}** ${tag}(#s${ev.fromRound}–#s${ev.toRound}, ${ev.originalTokens} -> ${ev.noteTokens} tok): **${ev.title}** — ${ev.note.replace(/\n/g, ' ')}`)
       }
     }

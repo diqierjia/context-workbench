@@ -1,6 +1,6 @@
 {
   "name": "context-workbench-dsh",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "description": "Reversible, model-driven workbench context management for DeepSeek Harness — evict noise with semantic notes, pin invariants, retrieve verbatim originals, and inspect your desk live.",
   "type": "module",
   "license": "MIT",

@@ -10,7 +10,7 @@ function makeLongText(prefix: string, repeats: number): string {
   return Array.from({ length: repeats }, (_, i) => `${prefix} line ${i + 1}: detailed diagnostic trace payload value=${i * 17}`).join('\n')
 }
 
-test('WorkbenchEngine tracks step-granularity rounds mid-turn, protects initial task & active step, evicts, pins, and retrieves verbatim', () => {
+test('WorkbenchEngine tracks step-granularity rounds mid-turn, includes initial task, protects active step, evicts, pins, and retrieves verbatim', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-engine-test-'))
   const engine = new WorkbenchEngine({
     dataDir: dir,
@@ -29,7 +29,7 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, protects initial 
     { role: 'assistant', content: 'Step 3: synthesizing root cause and preparing patch.' },
   ]
 
-  // Turn 1: project & archive all 3 steps (initial task stays outside #s1..#s3)
+  // Turn 1: project & archive all 3 steps (initial task is part of #s1)
   const proj1 = engine.projectRequest({ system: 'You are a helpful coding agent.', messages }, 'sess-1')
   assert.equal(existsSync(engine.store.getIndexPath('sess-1')), true)
   assert.equal(existsSync(engine.store.getRoundFilePath('sess-1', 1)), true)
@@ -60,17 +60,6 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, protects initial 
   assert.equal(ev1.ok, true)
   assert.equal(ev1.note?.id, 'ev-1')
 
-  // Overlap should be rejected
-  const overlap = engine.evict({
-    sessionId: 'sess-1',
-    from_round: 1,
-    to_round: 2,
-    title: 'Overlap',
-    note: 'Should fail',
-  })
-  assert.equal(overlap.ok, false)
-  assert.match(overlap.message, /overlaps/)
-
   // Pin specific lines from evicted step #s1 -> brings verbatim lines into stable prefix
   const pinRes = engine.pin({
     sessionId: 'sess-1',
@@ -93,13 +82,14 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, protects initial 
   assert.match(retRes.content ?? '', /10:/)
   assert.match(retRes.content ?? '', /sglang-step1-log/)
 
-  // Projection after eviction: initial task prompt stays intact, step 1 replaced by note,
+  // Projection after eviction: initial task prompt is archived, step 1 replaced by note,
   // pin block in system prefix, desk shrinks, and round IDs do NOT shift!
   const proj2 = engine.projectRequest({ system: 'You are a helpful coding agent.', messages }, 'sess-1')
   const projectedUserTexts = (proj2.options.messages || []).map(m =>
     typeof m.content === 'string' ? m.content : m.content.map(b => b.text || '').join('\n'),
   )
-  assert.ok(projectedUserTexts.some(t => t.includes('Initial task: investigate stream ordering bug')))
+  assert.ok(!projectedUserTexts.some(t => t.includes('Initial task: investigate stream ordering bug')))
+  assert.match(engine.retrieve({ sessionId: 'sess-1', round: 1 }).content ?? '', /Initial task: investigate stream ordering bug/)
   assert.ok(projectedUserTexts.some(t => t.includes('[WORKBENCH NOTE ev-1 | #s1–#s1')))
   assert.ok(typeof proj2.options.system === 'string' && proj2.options.system.includes('Workbench Pinned Invariants'))
   assert.ok(proj2.options.system.includes('Key sglang trace lines'))
@@ -120,11 +110,22 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, protects initial 
   const state = reloaded.getOrCreateSession('sess-1')
   assert.equal(state.evictions.length, 1)
   assert.equal(state.pins.length, 1)
-  assert.equal(state.stats.retrieveCount, 2)
+  assert.equal(state.stats.retrieveCount, 3)
 
   // Unpin works
   const unpinRes = reloaded.unpin({ sessionId: 'sess-1', pin_id: 'pin-1' })
   assert.equal(unpinRes.ok, true)
   assert.equal(reloaded.getOrCreateSession('sess-1').pins.length, 0)
   assert.equal(reloaded.buildDynamicPromptSection('sess-1'), '')
+})
+
+
+test('a pending initial or follow-up user request stays on the desk until its assistant step', () => {
+  const engine = new WorkbenchEngine({ dataDir: mkdtempSync(join(tmpdir(), 'wb-pending-')) })
+  const first: DshMessage = { role: 'user', content: 'First pending request' }
+  const p1 = engine.projectRequest({ messages: [first] }, 'pending')
+  assert.ok(p1.options.messages?.includes(first))
+  const follow: DshMessage = { role: 'user', content: 'Follow-up pending request' }
+  const p2 = engine.projectRequest({ messages: [first, { role: 'assistant', content: 'Answer' }, follow] }, 'pending')
+  assert.ok(p2.options.messages?.includes(follow))
 })

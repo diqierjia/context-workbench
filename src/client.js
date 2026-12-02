@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v6'
+    const STYLE_ID = 'cw-dsh-styles-v7'
 
     const SEGMENTS = [
       { key: 'system', label: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
       style.textContent = `
         .cw-page {
           min-height: 100%;
-          padding: 32px 36px 52px;
+          padding: 32px 36px 150px;
           background: #faf9f6;
           color: #1c1917;
           font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Helvetica Neue", sans-serif;
@@ -225,18 +225,20 @@ window.__ModuleLoader__.load({
 
     function ContextCurve(props) {
       const { snapshots, selectedIdx, onSelect } = props
+      const [hoverIdx, setHoverIdx] = React.useState(null)
       if (!snapshots || snapshots.length === 0) {
         return h('div', { className: 'cw-card-sub', style: { padding: '24px 0', textAlign: 'center' } }, '发起对话后，这里将展示上下文长度随步骤的变化趋势。')
       }
 
       const W = 900
-      const H = 205
-      const padL = 44
+      const H = 212
+      const padL = 46
       const padR = 24
-      const padT = 28
-      const padB = 28
+      const padT = 30
+      const padB = 30
       const plotW = W - padL - padR
       const plotH = H - padT - padB
+      const dense = snapshots.length > 36
 
       const maxVal = Math.max(1000, ...snapshots.map(s => Math.max(s.deskTokens || 0, s.rawTokens || 0)))
       const yMax = Math.ceil((maxVal * 1.2) / 500) * 500
@@ -254,22 +256,87 @@ window.__ModuleLoader__.load({
         ? `M ${rawCoords.map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' L ')} L ${[...deskCoords].reverse().map(p => `${p[0].toFixed(1)} ${p[1].toFixed(1)}`).join(' L ')} Z`
         : ''
 
+      // Vertical turn dividers with automatic label collision avoidance
       const turnDividers = []
+      let lastTurnLabelX = -Infinity
       for (let i = 1; i < snapshots.length; i++) {
         const prevTurn = snapshots[i - 1].conversationTurn || 1
         const currTurn = snapshots[i].conversationTurn || 1
         if (currTurn !== prevTurn) {
-          turnDividers.push({
-            x: (xOf(i - 1) + xOf(i)) / 2,
-            turn: currTurn,
-          })
+          const x = (xOf(i - 1) + xOf(i)) / 2
+          const showLabel = x - lastTurnLabelX >= 52 && x <= W - padR - 36
+          if (showLabel) lastTurnLabelX = x
+          turnDividers.push({ x, turn: currTurn, showLabel })
         }
       }
 
       const activeIdx = Math.min(Math.max(0, selectedIdx), snapshots.length - 1)
       const activeX = xOf(activeIdx)
+      const focusIdx = hoverIdx !== null && hoverIdx < snapshots.length ? hoverIdx : activeIdx
 
-      return h('svg', { className: 'cw-curve-svg', viewBox: `0 0 ${W} ${H}` },
+      // Detect eviction steps (either evictedRoundsCount grew OR note count/tokens jumped via consolidation)
+      const evictFlags = snapshots.map((s, i) => {
+        const prevEv = i > 0 ? (snapshots[i - 1].evictedRoundsCount || 0) : 0
+        return (s.evictedRoundsCount || 0) > prevEv
+      })
+      const totalEvicts = evictFlags.filter(Boolean).length
+      const showAllEvictPills = totalEvicts <= 6
+      let lastEvictPillX = -Infinity
+      const evictPillFlags = snapshots.map((_, i) => {
+        if (!evictFlags[i]) return false
+        if (i === activeIdx || i === hoverIdx) return true
+        if (!showAllEvictPills) return false
+        const cx = deskCoords[i][0]
+        if (cx - lastEvictPillX >= 44) {
+          lastEvictPillX = cx
+          return true
+        }
+        return false
+      })
+
+      // Auto-thin X-axis tick labels so dense charts (e.g. 87 steps) stay crisp and legible
+      const visibleTicks = new Set()
+      if (snapshots.length <= 12) {
+        for (let i = 0; i < snapshots.length; i++) visibleTicks.add(i)
+      } else {
+        const desiredTicks = 9
+        const stride = Math.max(1, Math.round((snapshots.length - 1) / (desiredTicks - 1)))
+        visibleTicks.add(0)
+        for (let i = stride; i < snapshots.length - 1; i += stride) {
+          if (xOf(snapshots.length - 1) - xOf(i) >= 54) visibleTicks.add(i)
+        }
+        visibleTicks.add(snapshots.length - 1)
+        // Always show selected step, clearing any nearby regular tick that would collide with it
+        for (const idx of [...visibleTicks]) {
+          if (idx !== activeIdx && Math.abs(xOf(idx) - activeX) < 52) {
+            visibleTicks.delete(idx)
+          }
+        }
+        visibleTicks.add(activeIdx)
+      }
+
+      const hitWidth = Math.max(8, plotW / Math.max(1, snapshots.length))
+      const hoverSnap = hoverIdx !== null ? snapshots[hoverIdx] : null
+      const hoverX = hoverIdx !== null ? deskCoords[hoverIdx][0] : 0
+      const hoverY = hoverIdx !== null ? deskCoords[hoverIdx][1] : 0
+      const hoverTip = hoverSnap
+        ? (() => {
+            const u = hoverSnap.usage
+            const line1 = `第 ${hoverSnap.turn} 步${hoverSnap.conversationTurn ? ` · 第 ${hoverSnap.conversationTurn} 轮` : ''}${evictFlags[hoverIdx] ? ' · 收走' : ''}`
+            const line2 = `桌面 ${fmtK(hoverSnap.deskTokens)} / 原始 ${fmtK(hoverSnap.rawTokens)}${u ? ` · 命中 ${Math.round((u.cacheHitRate || 0) * 100)}% · ${fmtRmb(u.actualCostCny)}` : ''}`
+            const boxW = Math.max(168, Math.min(280, Math.max(line1.length, line2.length) * 6.8 + 20))
+            const boxH = 40
+            const bx = Math.min(Math.max(padL + 4, hoverX - boxW / 2), W - padR - boxW - 2)
+            const by = hoverY > padT + 56 ? Math.max(padT + 2, hoverY - boxH - 14) : Math.min(padT + plotH - boxH - 4, hoverY + 14)
+            return { line1, line2, boxW, boxH, bx, by }
+          })()
+        : null
+
+      return h('svg', {
+        className: 'cw-curve-svg',
+        viewBox: `0 0 ${W} ${H}`,
+        onMouseLeave: () => setHoverIdx(null),
+      },
         h('defs', null,
           h('linearGradient', { id: 'cwPaperFill', x1: '0', y1: '0', x2: '0', y2: '1' },
             h('stop', { offset: '0%', stopColor: '#0f766e', stopOpacity: '0.13' }),
@@ -287,7 +354,7 @@ window.__ModuleLoader__.load({
         savedRibbon ? h('path', { d: savedRibbon, fill: 'rgba(214,211,209,0.22)' }) : null,
         snapshots.length > 1 ? h('path', { d: rawPath, fill: 'none', stroke: '#a8a29e', strokeWidth: '1.5', strokeDasharray: '4 4' }) : null,
         areaPath ? h('path', { d: areaPath, fill: 'url(#cwPaperFill)' }) : null,
-        snapshots.length > 1 ? h('path', { d: deskPath, fill: 'none', stroke: '#0f766e', strokeWidth: '2.3', strokeLinecap: 'round' }) : null,
+        snapshots.length > 1 ? h('path', { d: deskPath, fill: 'none', stroke: '#0f766e', strokeWidth: dense ? '1.9' : '2.3', strokeLinecap: 'round' }) : null,
         turnDividers.map((div, idx) =>
           h('g', { key: `td-${idx}` },
             h('line', {
@@ -295,37 +362,90 @@ window.__ModuleLoader__.load({
               y1: padT - 10,
               x2: div.x,
               y2: padT + plotH,
-              stroke: '#94a3b8',
-              strokeWidth: '1.2',
+              stroke: turnDividers.length > 12 ? '#cbd5e1' : '#94a3b8',
+              strokeWidth: turnDividers.length > 12 ? '1' : '1.2',
               strokeDasharray: '4 4',
             }),
-            h('text', {
-              x: div.x + 4,
-              y: padT - 1,
-              textAnchor: 'start',
-              fill: '#78716c',
-              fontSize: '9.5',
-              fontWeight: '500',
-            }, `第 ${div.turn} 轮`),
+            div.showLabel
+              ? h('text', {
+                  x: div.x + 4,
+                  y: padT - 2,
+                  textAnchor: 'start',
+                  fill: '#78716c',
+                  fontSize: '9.5',
+                  fontWeight: '500',
+                }, `第 ${div.turn} 轮`)
+              : null,
           ),
         ),
         h('line', { x1: activeX, y1: padT - 4, x2: activeX, y2: padT + plotH, stroke: '#d6d3d1', strokeDasharray: '2 3' }),
+        hoverIdx !== null && hoverIdx !== activeIdx
+          ? h('line', { x1: hoverX, y1: padT - 4, x2: hoverX, y2: padT + plotH, stroke: '#94a3b8', strokeDasharray: '2 2', strokeOpacity: '0.7' })
+          : null,
         snapshots.map((s, i) => {
           const [cx, cy] = deskCoords[i]
-          const prevEv = i > 0 ? (snapshots[i - 1].evictedRoundsCount || 0) : 0
-          const didEvict = (s.evictedRoundsCount || 0) > prevEv
+          const didEvict = evictFlags[i]
           const isSel = i === activeIdx
+          const isHover = i === hoverIdx
           const color = didEvict ? '#d97706' : '#0f766e'
-          return h('g', { key: `n-${i}`, style: { cursor: 'pointer' }, onClick: () => onSelect(i) },
-            isSel ? h('circle', { cx, cy, r: 9, fill: color, fillOpacity: '0.14' }) : null,
-            h('circle', { cx, cy, r: isSel ? 4.8 : (didEvict ? 4.4 : 3.2), fill: color, stroke: '#ffffff', strokeWidth: '2' }),
-            didEvict ? h('g', null,
+          const dotR = isSel ? 4.8 : (isHover ? 4.4 : (didEvict ? (dense ? 3.2 : 4.2) : (dense ? 2.1 : 3.2)))
+          return h('g', {
+            key: `n-${i}`,
+            style: { cursor: 'pointer' },
+            onClick: () => onSelect(i),
+            onMouseEnter: () => setHoverIdx(i),
+          },
+            h('rect', {
+              x: cx - hitWidth / 2,
+              y: padT - 4,
+              width: hitWidth,
+              height: plotH + padB,
+              fill: 'transparent',
+            }),
+            isSel || isHover ? h('circle', { cx, cy, r: isSel ? 9 : 7.5, fill: color, fillOpacity: '0.15' }) : null,
+            h('circle', { cx, cy, r: dotR, fill: color, stroke: '#ffffff', strokeWidth: dense && !isSel && !isHover ? '1.3' : '2' }),
+            evictPillFlags[i] && !hoverTip ? h('g', null,
               h('rect', { x: cx - 19, y: Math.max(2, cy - 26), width: 38, height: 17, rx: 8.5, fill: '#fef3c7', stroke: '#fde68a', strokeWidth: 0.9 }),
               h('text', { x: cx, y: Math.max(13.5, cy - 14.5), textAnchor: 'middle', fill: '#92400e', fontSize: '9.5', fontWeight: '600' }, '收走'),
             ) : null,
-            h('text', { x: cx, y: H - 7, textAnchor: 'middle', fill: isSel ? '#1c1917' : '#a8a29e', fontSize: '10.5', fontWeight: isSel ? '600' : '400' }, `第 ${s.turn} 步`),
+            visibleTicks.has(i)
+              ? h('text', {
+                  x: cx,
+                  y: H - 8,
+                  textAnchor: i === 0 ? 'start' : (i === snapshots.length - 1 ? 'end' : 'middle'),
+                  fill: isSel ? '#1c1917' : '#a8a29e',
+                  fontSize: '10.5',
+                  fontWeight: isSel ? '600' : '400',
+                }, `第 ${s.turn} 步`)
+              : null,
           )
         }),
+        hoverTip
+          ? h('g', { style: { pointerEvents: 'none' } },
+              h('rect', {
+                x: hoverTip.bx,
+                y: hoverTip.by,
+                width: hoverTip.boxW,
+                height: hoverTip.boxH,
+                rx: 8,
+                fill: '#1c1917',
+                fillOpacity: '0.92',
+              }),
+              h('text', {
+                x: hoverTip.bx + 10,
+                y: hoverTip.by + 16,
+                fill: '#faf9f6',
+                fontSize: '10.5',
+                fontWeight: '600',
+              }, hoverTip.line1),
+              h('text', {
+                x: hoverTip.bx + 10,
+                y: hoverTip.by + 31,
+                fill: '#d6d3d1',
+                fontSize: '10',
+              }, hoverTip.line2),
+            )
+          : null,
       )
     }
 
@@ -612,30 +732,34 @@ window.__ModuleLoader__.load({
           ),
 
           h('div', { className: 'cw-cols' },
-            h('div', { className: 'cw-card', style: { marginBottom: 0 } },
-              h('div', { className: 'cw-card-head' },
-                h('h3', { className: 'cw-card-title' }, `留存便条 (${state.evictions.length})`),
-                h('span', { className: 'cw-card-sub' }, '原文已归档，随时可取回'),
-              ),
-              state.evictions.length === 0
-                ? h('div', { className: 'cw-card-sub' }, '暂无已收走的步骤便条。')
-                : state.evictions.map(ev => {
-                    const pctSaved = ev.originalTokens > 0 ? Math.round(((ev.originalTokens - ev.noteTokens) / ev.originalTokens) * 100) : 0
-                    return h('div', { key: ev.id, className: 'cw-note-card' },
-                      h('div', { className: 'cw-item-top' },
-                        h('div', { className: 'cw-item-name' },
-                          h('span', null, ev.title),
-                          h('span', { className: 'cw-pill-amber' }, `第 ${ev.fromRound}–${ev.toRound} 步 · 省 ${pctSaved}%${ev.compacted ? ' · 已随兜底压缩' : ''}`),
+            (() => {
+              const visibleEvictions = state.evictions.filter(ev => !ev.mergedInto)
+              const mergedCount = state.evictions.length - visibleEvictions.length
+              return h('div', { className: 'cw-card', style: { marginBottom: 0 } },
+                h('div', { className: 'cw-card-head' },
+                  h('h3', { className: 'cw-card-title' }, `留存便条 (${visibleEvictions.length})`),
+                  h('span', { className: 'cw-card-sub' }, `原文已归档，随时可取回${mergedCount > 0 ? ` · 已合并 ${mergedCount} 条旧便条` : ''}`),
+                ),
+                visibleEvictions.length === 0
+                  ? h('div', { className: 'cw-card-sub' }, '暂无已收走的步骤便条。')
+                  : visibleEvictions.map(ev => {
+                      const pctSaved = ev.originalTokens > 0 ? Math.round(((ev.originalTokens - ev.noteTokens) / ev.originalTokens) * 100) : 0
+                      return h('div', { key: ev.id, className: 'cw-note-card' },
+                        h('div', { className: 'cw-item-top' },
+                          h('div', { className: 'cw-item-name' },
+                            h('span', null, ev.title),
+                            h('span', { className: 'cw-pill-amber' }, `第 ${ev.fromRound}–${ev.toRound} 步 · 省 ${pctSaved}%${ev.compacted ? ' · 已随兜底压缩' : ''}`),
+                          ),
                         ),
-                      ),
-                      h('div', { className: 'cw-body' }, ev.note),
-                      h('div', { className: 'cw-foot' },
-                        h('span', null, `${fmtK(ev.originalTokens)} → ${fmtK(ev.noteTokens)} Token`),
-                        h('span', null, `归档：${ev.archiveFiles.join('、')}`),
-                      ),
-                    )
-                  }),
-            ),
+                        h('div', { className: 'cw-body' }, ev.note),
+                        h('div', { className: 'cw-foot' },
+                          h('span', null, `${fmtK(ev.originalTokens)} → ${fmtK(ev.noteTokens)} Token`),
+                          h('span', null, `归档：${ev.archiveFiles.join('、')}`),
+                        ),
+                      )
+                    }),
+              )
+            })(),
 
             h('div', { className: 'cw-card', style: { marginBottom: 0 } },
               h('div', { className: 'cw-card-head' },

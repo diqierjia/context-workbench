@@ -193,13 +193,13 @@ test('Real @deepseek-ai/dsh-session integration: wb_evict surfaceOp replace & ag
   )
   assert.match(String(out), /Evicted #s1–#s2 as ev-1/)
 
-  // Verify REAL DSH Session.deriveMessages() actually shrank and contains the note + initial task!
+  // Verify REAL DSH Session.deriveMessages() actually shrank and contains the note and archives the initial task!
   const afterDerived = realSession.deriveMessages()
   assert.ok(afterDerived.length < beforeDerived.length, 'real DSH surface must shrink after wb_evict')
   const texts = afterDerived.map((m: any) =>
     Array.isArray(m.content) ? m.content.map((b: any) => b.text || '').join('\n') : String(m.content || ''),
   )
-  assert.ok(texts.some((t: string) => t.includes('Fix bug in server.py')), 'initial task prompt stays on desk')
+  assert.ok(!texts.some((t: string) => t.includes('Fix bug in server.py')), 'initial task prompt is evicted')
   assert.ok(texts.some((t: string) => t.includes('[WORKBENCH NOTE ev-1 | #s1–#s2')), 'semantic note appears in derived LLM messages')
   assert.ok(!texts.some((t: string) => t.includes('Huge verbose log output')), 'evicted log noise is gone from derived LLM messages')
 

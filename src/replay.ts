@@ -212,7 +212,7 @@ export function renderWorkbenchReplayHtml(
 
   <div class="cols">
     <div class="card" style="margin-bottom:0">
-      <div class="card-head"><h2>留存便条 (${state.evictions.length})</h2><span class="card-sub">原文已归档，随时可取回</span></div>
+      <div class="card-head"><h2>留存便条 (${state.evictions.filter(e => !e.mergedInto).length})</h2><span class="card-sub">原文已归档，随时可取回</span></div>
       <div id="evictionsList"></div>
     </div>
     <div class="card" style="margin-bottom:0">
@@ -251,8 +251,9 @@ function drawCurve(activeIdx) {
   const svg = document.getElementById('curveSvg');
   const snaps = DATA.snapshots || [];
   if (!snaps.length) { svg.innerHTML = ''; return; }
-  const W = 900, H = 205, padL = 44, padR = 24, padT = 28, padB = 28;
+  const W = 900, H = 212, padL = 46, padR = 24, padT = 30, padB = 30;
   const plotW = W - padL - padR, plotH = H - padT - padB;
+  const dense = snaps.length > 36;
   const maxVal = Math.max(1000, ...snaps.map(s => Math.max(s.deskTokens || 0, s.rawTokens || 0)));
   const yMax = Math.ceil((maxVal * 1.2) / 500) * 500;
   const xOf = i => snaps.length === 1 ? padL + plotW / 2 : padL + (i / (snaps.length - 1)) * plotW;
@@ -273,35 +274,74 @@ function drawCurve(activeIdx) {
     out += '<path d="' + ribbon + '" fill="rgba(214,211,209,0.22)"/>';
     out += '<path d="' + rawD + '" fill="none" stroke="#a8a29e" stroke-width="1.5" stroke-dasharray="4 4"/>';
     out += '<path d="' + areaD + '" fill="url(#pFill)"/>';
-    out += '<path d="' + deskD + '" fill="none" stroke="#0f766e" stroke-width="2.3" stroke-linecap="round"/>';
+    out += '<path d="' + deskD + '" fill="none" stroke="#0f766e" stroke-width="' + (dense ? '1.9' : '2.3') + '" stroke-linecap="round"/>';
   }
+  const dividers = [];
+  let lastTurnLabelX = -Infinity;
   for (let i = 1; i < snaps.length; i++) {
     const prevTurn = snaps[i - 1].conversationTurn || 1;
     const currTurn = snaps[i].conversationTurn || 1;
     if (currTurn !== prevTurn) {
       const dx = (xOf(i - 1) + xOf(i)) / 2;
-      out += '<line x1="' + dx.toFixed(1) + '" y1="' + (padT - 10) + '" x2="' + dx.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>';
-      out += '<text x="' + (dx + 4).toFixed(1) + '" y="' + (padT - 1) + '" text-anchor="start" fill="#78716c" font-size="9.5" font-weight="500">第 ' + currTurn + ' 轮</text>';
+      const showLabel = dx - lastTurnLabelX >= 52 && dx <= W - padR - 36;
+      if (showLabel) lastTurnLabelX = dx;
+      dividers.push({ dx, currTurn, showLabel });
     }
   }
+  dividers.forEach(d => {
+    out += '<line x1="' + d.dx.toFixed(1) + '" y1="' + (padT - 10) + '" x2="' + d.dx.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="' + (dividers.length > 12 ? '#cbd5e1' : '#94a3b8') + '" stroke-width="' + (dividers.length > 12 ? '1' : '1.2') + '" stroke-dasharray="4 4"/>';
+    if (d.showLabel) {
+      out += '<text x="' + (d.dx + 4).toFixed(1) + '" y="' + (padT - 2) + '" text-anchor="start" fill="#78716c" font-size="9.5" font-weight="500">第 ' + d.currTurn + ' 轮</text>';
+    }
+  });
   const ax = xOf(activeIdx);
   out += '<line x1="' + ax + '" y1="' + (padT - 4) + '" x2="' + ax + '" y2="' + (padT + plotH) + '" stroke="#d6d3d1" stroke-dasharray="2 3"/>';
+  const evictFlags = snaps.map((s, i) => (s.evictedRoundsCount || 0) > (i > 0 ? (snaps[i - 1].evictedRoundsCount || 0) : 0));
+  const showAllPills = evictFlags.filter(Boolean).length <= 6;
+  let lastPillX = -Infinity;
+  const visibleTicks = new Set();
+  if (snaps.length <= 12) {
+    for (let i = 0; i < snaps.length; i++) visibleTicks.add(i);
+  } else {
+    const stride = Math.max(1, Math.round((snaps.length - 1) / 8));
+    visibleTicks.add(0);
+    for (let i = stride; i < snaps.length - 1; i += stride) {
+      if (xOf(snaps.length - 1) - xOf(i) >= 54) visibleTicks.add(i);
+    }
+    visibleTicks.add(snaps.length - 1);
+    for (const idx of [...visibleTicks]) {
+      if (idx !== activeIdx && Math.abs(xOf(idx) - ax) < 52) visibleTicks.delete(idx);
+    }
+    visibleTicks.add(activeIdx);
+  }
+  const hitW = Math.max(8, plotW / Math.max(1, snaps.length));
   snaps.forEach((s, i) => {
     const [cx, cy] = deskPts[i];
-    const prevEv = i > 0 ? (snaps[i - 1].evictedRoundsCount || 0) : 0;
-    const didEvict = (s.evictedRoundsCount || 0) > prevEv;
+    const didEvict = evictFlags[i];
     const isSel = i === activeIdx;
     const fill = didEvict ? '#d97706' : '#0f766e';
-    out += '<g data-turn-idx="' + i + '" style="cursor:pointer">';
-    if (isSel) out += '<circle cx="' + cx + '" cy="' + cy + '" r="9" fill="' + fill + '" fill-opacity="0.14"/>';
-    out += '<circle cx="' + cx + '" cy="' + cy + '" r="' + (isSel ? 4.8 : (didEvict ? 4.4 : 3.2)) + '" fill="' + fill + '" stroke="#ffffff" stroke-width="2"/>';
+    const r = isSel ? 4.8 : (didEvict ? (dense ? 3.2 : 4.2) : (dense ? 2.1 : 3.2));
+    let showPill = false;
     if (didEvict) {
+      if (isSel) showPill = true;
+      else if (showAllPills && cx - lastPillX >= 44) { showPill = true; lastPillX = cx; }
+    }
+    const tip = '第 ' + s.turn + ' 步' + (s.conversationTurn ? '（第 ' + s.conversationTurn + ' 轮）' : '') + ' · 桌面 ' + fmtK(s.deskTokens) + ' / 原始 ' + fmtK(s.rawTokens);
+    out += '<g data-turn-idx="' + i + '" style="cursor:pointer"><title>' + tip + '</title>';
+    out += '<rect x="' + (cx - hitW / 2).toFixed(1) + '" y="' + (padT - 4) + '" width="' + hitW.toFixed(1) + '" height="' + (plotH + padB) + '" fill="transparent"/>';
+    if (isSel) out += '<circle cx="' + cx + '" cy="' + cy + '" r="9" fill="' + fill + '" fill-opacity="0.14"/>';
+    out += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="' + fill + '" stroke="#ffffff" stroke-width="' + (dense && !isSel ? '1.3' : '2') + '"/>';
+    if (showPill) {
       out += '<rect x="' + (cx - 19) + '" y="' + Math.max(2, cy - 26) + '" width="38" height="17" rx="8.5" fill="#fef3c7" stroke="#fde68a" stroke-width="0.9"/>';
       out += '<text x="' + cx + '" y="' + Math.max(13.5, cy - 14.5) + '" text-anchor="middle" fill="#92400e" font-size="9.5" font-weight="600">收走</text>';
     }
-    out += '<text x="' + cx + '" y="' + (H - 7) + '" text-anchor="middle" fill="' + (isSel ? '#1c1917' : '#a8a29e') + '" font-size="10.5" font-weight="' + (isSel ? '600' : '400') + '">第 ' + s.turn + ' 步</text>';
+    if (visibleTicks.has(i)) {
+      const anchor = i === 0 ? 'start' : (i === snaps.length - 1 ? 'end' : 'middle');
+      out += '<text x="' + cx + '" y="' + (H - 8) + '" text-anchor="' + anchor + '" fill="' + (isSel ? '#1c1917' : '#a8a29e') + '" font-size="10.5" font-weight="' + (isSel ? '600' : '400') + '">第 ' + s.turn + ' 步</text>';
+    }
     out += '</g>';
   });
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
   svg.innerHTML = out;
   svg.querySelectorAll('[data-turn-idx]').forEach(g => {
     g.addEventListener('click', () => {
@@ -386,7 +426,8 @@ slider.addEventListener('input', () => renderTurn(Number(slider.value)));
 renderTurn(Number(slider.value));
 
 const evEl = document.getElementById('evictionsList');
-evEl.innerHTML = DATA.evictions.length ? DATA.evictions.map(ev => {
+const visibleEvs = (DATA.evictions || []).filter(ev => !ev.mergedInto);
+evEl.innerHTML = visibleEvs.length ? visibleEvs.map(ev => {
   const pct = ev.originalTokens > 0 ? Math.round(((ev.originalTokens - ev.noteTokens) / ev.originalTokens) * 100) : 0;
   return '<div class="note-card"><div class="item-top"><span>' + ev.title + '</span><span class="pill-amber">第 ' + ev.fromRound + '–' + ev.toRound + ' 步 · 省 ' + pct + '%' + (ev.compacted ? ' · 已随兜底压缩' : '') + '</span></div>' +
   '<div class="body">' + ev.note.replace(/</g, '&lt;') + '</div>' +
