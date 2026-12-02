@@ -10,6 +10,7 @@ import type {
   DshSessionLike,
   DshStreamChunk,
 } from './dsh-types.js'
+import { normalizeRawUsage } from './pricing.js'
 import { WorkbenchEngine } from './engine.js'
 import { buildWorkbenchSystemPrompt } from './prompts.js'
 import { registerWorkbenchTools } from './tools.js'
@@ -118,14 +119,34 @@ export function apply(ctx: DshContextLike, rawConfig?: Partial<WorkbenchConfig>)
             observedTurn = snapshot.turn
           }
           let latestUsage: Record<string, unknown> | undefined
-          for await (const chunk of next()) {
-            if (chunk && typeof chunk === 'object' && chunk.usage && typeof chunk.usage === 'object') {
-              latestUsage = chunk.usage as Record<string, unknown>
+          let hasMeaningfulOutput = false
+          try {
+            for await (const chunk of next()) {
+              if (chunk && typeof chunk === 'object') {
+                if (chunk.usage && typeof chunk.usage === 'object') latestUsage = chunk.usage as Record<string, unknown>
+                const meaningful = (value: unknown): boolean => {
+                  if (typeof value === 'string') return value.length > 0
+                  if (Array.isArray(value)) return value.some(meaningful)
+                  if (value && typeof value === 'object') return Object.entries(value).some(([key, val]) => key !== 'type' && meaningful(val))
+                  return false
+                }
+                if (!/error/i.test(String(chunk.type || ''))) {
+                  hasMeaningfulOutput ||= ['text', 'delta', 'reasoning', 'toolCall', 'toolCalls', 'tool_call', 'content'].some(key => meaningful(chunk[key])) || (/tool[-_/]?call/i.test(String(chunk.type || '')) && ['id', 'name', 'arguments', 'input'].some(key => meaningful(chunk[key])))
+                }
+              }
+              yield chunk
             }
-            yield chunk
+          } catch (err) {
+            if (!options?.purpose && sid && observedTurn !== undefined) engine.discardObservedLlmCall(sid, observedTurn)
+            throw err
           }
-          if (!options?.purpose && sid && latestUsage) {
-            engine.recordLlmUsage(sid, latestUsage, options.model, options.provider, observedTurn)
+          if (!options?.purpose && sid && observedTurn !== undefined && latestUsage) {
+            const usage = normalizeRawUsage(latestUsage)
+            if (usage && usage.totalPromptTokens === 0 && usage.outputTokens === 0 && !hasMeaningfulOutput) {
+              engine.discardObservedLlmCall(sid, observedTurn)
+            } else {
+              engine.recordLlmUsage(sid, latestUsage, options.model, options.provider, observedTurn)
+            }
           }
         },
       ),

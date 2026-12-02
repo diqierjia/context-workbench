@@ -184,7 +184,7 @@ export function renderWorkbenchReplayHtml(
       <div class="metric-s">按纯累加保前缀缓存推算</div>
     </div>
   </div>
-  ${costSummary ? `<div class="cost-note">计费口径（${costSummary.model ? `${escapeHtml(costSummary.model)} · ` : ''}${escapeHtml(costSummary.pricingLabel)}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量。</div>` : ''}
+  ${costSummary ? `<div class="cost-note">计费口径（${costSummary.model ? `${escapeHtml(costSummary.model)} · ` : ''}${escapeHtml(costSummary.pricingLabel)}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}。</div>` : ''}
 
   <div class="card">
     <div class="card-head">

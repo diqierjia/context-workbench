@@ -183,6 +183,7 @@ export interface SessionCostSummary {
   baselineTotalCostCny: number
   savedCostCny: number
   savedCostRatio: number
+  dshTotalsSynced?: boolean
   apiMeasuredSteps: number
   totalSteps: number
 }

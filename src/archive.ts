@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { StepDetail, WorkbenchSessionState } from './types.js'
 
@@ -42,6 +42,10 @@ export class SidecarArchiveStore {
   writeStepDetail(sessionId: string, turn: number, detail: StepDetail): void {
     const filePath = this.getStepDetailPath(sessionId, turn)
     this.atomicWrite(filePath, JSON.stringify(detail))
+  }
+
+  deleteStepDetail(sessionId: string, turn: number): void {
+    rmSync(this.getStepDetailPath(sessionId, turn), { force: true })
   }
 
   readStepDetail(sessionId: string, turn: number): StepDetail | null {

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type {
   DshContentBlock,
   DshGenerateOptions,
@@ -9,7 +11,7 @@ import type {
   DshSessionLike,
   DshUserMessage,
 } from './dsh-types.js'
-import { SidecarArchiveStore } from './archive.js'
+import { sanitizeSessionId, SidecarArchiveStore } from './archive.js'
 import {
   computeBaselineStepCostCny,
   computeUsageCostCny,
@@ -713,6 +715,7 @@ export class WorkbenchEngine {
       const loaded = this.store.loadState(id)
       if (loaded) {
         state = loaded
+        this.pruneZeroUsageRetrySnapshots(state)
       } else {
         const now = new Date().toISOString()
         state = {
@@ -1699,6 +1702,52 @@ export class WorkbenchEngine {
     return out
   }
 
+  discardObservedLlmCall(sessionId: string, targetTurn: number): void {
+    const state = this.getOrCreateSession(sessionId)
+    const idx = state.snapshots.findIndex(s => s.turn === targetTurn)
+    if (idx < 0) return
+    const latest = idx === state.snapshots.length - 1
+    state.snapshots.splice(idx, 1)
+    if (latest) {
+      state.stats.totalModelCalls = Math.max(0, state.stats.totalModelCalls - 1)
+      state.lastModelCallAt = state.snapshots.at(-1)?.timestamp
+    }
+    this.store.deleteStepDetail(sessionId, targetTurn)
+    state.updatedAt = new Date().toISOString()
+    this.store.saveState(state)
+  }
+
+  private pruneZeroUsageRetrySnapshots(state: WorkbenchSessionState): void {
+    const original = state.snapshots
+    const kept = original.filter(s => !(s.usage?.source === 'api' && s.usage.totalPromptTokens === 0 && s.usage.outputTokens === 0))
+    if (kept.length === original.length) return
+    // Read all details before deleting old names so overlapping renames cannot overwrite them.
+    const details = kept.map(s => this.store.readStepDetail(state.sessionId, s.turn))
+    for (const snap of original) this.store.deleteStepDetail(state.sessionId, snap.turn)
+    kept.forEach((snap, i) => {
+      snap.turn = i + 1
+      const detail = details[i]
+      if (detail) this.store.writeStepDetail(state.sessionId, snap.turn, { ...detail, turn: snap.turn })
+    })
+    state.snapshots = kept
+    state.stats.totalModelCalls = kept.length
+    state.lastModelCallAt = kept.at(-1)?.timestamp
+    state.updatedAt = new Date().toISOString()
+    this.store.saveState(state)
+  }
+
+  private readDshTotals(sessionId: string): NormalizedUsage | null {
+    try {
+      // Only use a safe filename; never allow a session ID to escape the native sessions directory.
+      const file = join(dirname(this.config.dataDir), 'storages', 'session_projcache', 'sessions', `${sanitizeSessionId(sessionId)}.json`)
+      const totals = JSON.parse(readFileSync(file, 'utf8'))?.record?.rows?.tokenUsage?.val?.totals
+      const keys = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'] as const
+      if (!totals || !keys.every(k => typeof totals[k] === 'number' && Number.isFinite(totals[k]) && totals[k] >= 0)) return null
+      const totalPromptTokens = totals.uncachedInputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
+      return { ...totals, totalPromptTokens, cacheHitRate: totalPromptTokens ? totals.cacheReadTokens / totalPromptTokens : 0, source: 'api' }
+    } catch { return null }
+  }
+
   /**
    * Attaches real API usage (uncached input, cache read, cache write, output) to the matching
    * TurnSnapshot and computes both actual step cost and counterfactual no-workbench baseline cost.
@@ -1787,6 +1836,7 @@ export class WorkbenchEngine {
 
   /** Aggregates session-wide cache hit rate, actual cost (RMB), and counterfactual no-workbench baseline cost (RMB). */
   computeCostSummary(state: WorkbenchSessionState): SessionCostSummary {
+    this.pruneZeroUsageRetrySnapshots(state)
     const routed = this.routedModels.get(state.sessionId)
     let latestModel = routed?.model
     let totalPromptTokens = 0
@@ -1797,6 +1847,7 @@ export class WorkbenchEngine {
     let actualTotalCostCny = 0
     let baselineTotalCostCny = 0
     let apiMeasuredSteps = 0
+    let apiPromptSum = 0, apiCacheReadSum = 0, apiBaselineCost = 0, estimatedBaselineCost = 0, estPromptSum = 0
 
     let prevBaselinePrompt = 0
     for (let i = 0; i < state.snapshots.length; i++) {
@@ -1843,7 +1894,15 @@ export class WorkbenchEngine {
         totalOutputTokens += snap.usage.outputTokens
         actualTotalCostCny += snap.usage.actualCostCny
         baselineTotalCostCny += snap.usage.baselineCostCny
-        if (snap.usage.source === 'api') apiMeasuredSteps++
+        if (snap.usage.source === 'api') {
+          apiMeasuredSteps++
+          apiPromptSum += snap.usage.totalPromptTokens
+          apiCacheReadSum += snap.usage.cacheReadTokens
+          apiBaselineCost += snap.usage.baselineCostCny
+        } else {
+          estPromptSum += snap.usage.totalPromptTokens
+          estimatedBaselineCost += snap.usage.baselineCostCny
+        }
         prevBaselinePrompt = snap.usage.baselinePromptTokens
       } else {
         // Graceful fallback for legacy snapshots recorded before v0.1.4
@@ -1870,6 +1929,8 @@ export class WorkbenchEngine {
           pricing,
           actualUsedCacheWrite: false,
         })
+        estPromptSum += estUsage.totalPromptTokens
+        estimatedBaselineCost += baseCalc.baselineCostCny
         totalPromptTokens += estUsage.totalPromptTokens
         totalCacheReadTokens += estUsage.cacheReadTokens
         totalUncachedInputTokens += estUsage.uncachedInputTokens
@@ -1880,7 +1941,22 @@ export class WorkbenchEngine {
     }
 
     const pricing = resolveModelPricing(latestModel)
-    const overallCacheHitRate = totalPromptTokens > 0 ? totalCacheReadTokens / totalPromptTokens : 0
+    let dshTotalsSynced = false
+    const native = apiMeasuredSteps < state.snapshots.length ? this.readDshTotals(state.sessionId) : null
+    if (native && native.totalPromptTokens > 0) {
+      const scale = estPromptSum > 0 ? Math.min(3, Math.max(0.5, Math.max(0, native.totalPromptTokens - apiPromptSum) / estPromptSum)) : 1
+      baselineTotalCostCny = apiBaselineCost + estimatedBaselineCost * scale
+      totalPromptTokens = native.totalPromptTokens
+      totalCacheReadTokens = native.cacheReadTokens
+      totalCacheWriteTokens = native.cacheWriteTokens
+      totalUncachedInputTokens = native.uncachedInputTokens
+      totalOutputTokens = native.outputTokens
+      actualTotalCostCny = computeUsageCostCny(native, pricing)
+      dshTotalsSynced = true
+    }
+    const overallCacheHitRate = !dshTotalsSynced && apiMeasuredSteps > 0 && apiMeasuredSteps < state.snapshots.length
+      ? (apiPromptSum > 0 ? apiCacheReadSum / apiPromptSum : 0)
+      : (totalPromptTokens > 0 ? totalCacheReadTokens / totalPromptTokens : 0)
     const savedCostCny = baselineTotalCostCny - actualTotalCostCny
     const savedCostRatio = baselineTotalCostCny > 0 ? savedCostCny / baselineTotalCostCny : 0
 
@@ -1902,6 +1978,7 @@ export class WorkbenchEngine {
       baselineTotalCostCny,
       savedCostCny,
       savedCostRatio,
+      dshTotalsSynced,
       apiMeasuredSteps,
       totalSteps: state.snapshots.length,
     }

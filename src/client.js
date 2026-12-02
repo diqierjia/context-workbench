@@ -496,7 +496,7 @@ window.__ModuleLoader__.load({
 
           costSummary
             ? h('div', { className: 'cw-cost-note' },
-                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步来自真实 API 用量；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
+                `计费口径（${costSummary.model ? `${costSummary.model} · ` : ''}${costSummary.pricingLabel}）：输入 ¥${costSummary.inputPerMillion} / 缓存读 ¥${costSummary.cacheReadPerMillion} / 输出 ¥${costSummary.outputPerMillion}（元/百万 Token）· ${costSummary.apiMeasuredSteps}/${costSummary.totalSteps} 步逐帧实测${costSummary.dshTotalsSynced ? ' · 已对齐 DSH 原生累计用量' : ''}；理论花费按“不收走、连续步骤全量命中前缀缓存、空闲超 TTL 重算”推算。`,
               )
             : null,
 

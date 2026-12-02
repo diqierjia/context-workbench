@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { apply, createWorkbenchUserMessage } from '../src/index.js'
+import { apply, createWorkbenchUserMessage, WorkbenchEngine, SidecarArchiveStore } from '../src/index.js'
 import {
   computeBaselineStepCostCny,
   computeUsageCostCny,
@@ -555,4 +555,65 @@ test('pricing helpers compute exact RMB cache hit rate, actual cost, counterfact
   assert.match(clientSrc, /工作台便条/)
   assert.ok(!clientSrc.includes('指令回复'), 'client.js should use simplified 5-category labels')
   assert.ok(!clientSrc.includes('用量行'), 'client.js should not show standalone usage-line category')
+})
+
+
+test('failed and empty retry streams discard their snapshot and detail', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wb-retry-'))
+  try {
+    let hook: (...args: any[]) => AsyncIterable<unknown> = () => { throw new Error('missing hook') }
+    const ctx = {
+      on(event: string, listener: (...args: any[]) => any) { if (event === 'llm/stream') hook = listener; return () => {} },
+      systemPrompt: { section() { return () => {} } },
+      tools: { register() { return () => {} } },
+      get() { return undefined },
+    } as unknown as DshContextLike
+    const dispose = apply(ctx, { dataDir: dir })
+    const opts = { sessionId: 'retry', messages: [] }
+    const consume = async (stream: AsyncIterable<unknown>) => { for await (const _ of stream) { /* consume */ } }
+    await assert.rejects(consume(hook(opts, async function* () { throw new Error('network'); yield {} })), /network/)
+    await consume(hook(opts, async function* () { yield { type: 'finish', usage: { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 } } }))
+    const store = new SidecarArchiveStore(dir)
+    assert.equal(store.loadState('retry')?.snapshots.length, 0)
+    assert.equal(store.loadState('retry')?.stats.totalModelCalls, 0)
+    assert.equal(existsSync(join(dir, 'retry', 'steps', 'step-1.json')), false)
+    await consume(hook(opts, async function* () { yield { type: 'text', delta: 'ok' }; yield { usage: { inputTokens: 0, outputTokens: 0 } } }))
+    assert.equal(store.loadState('retry')?.snapshots.length, 1)
+    dispose()
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('historical retries are pruned with details remapped and native totals align legacy usage', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-native-'))
+  try {
+    const dir = join(root, 'context-workbench')
+    const engine = new WorkbenchEngine({ dataDir: dir })
+    const id = 'session-test'
+    const opts = { sessionId: id, model: 'deepseek', messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }] } as DshGenerateOptions
+    engine.observeLlmCall(opts, id)
+    engine.observeLlmCall(opts, id)
+    engine.recordLlmUsage(id, { inputTokens: 0, outputTokens: 0 }, 'deepseek', undefined, 2)
+    engine.observeLlmCall(opts, id)
+    engine.recordLlmUsage(id, { inputTokens: 10, cacheReadTokens: 90, outputTokens: 5 }, 'deepseek', undefined, 3)
+    const store = new SidecarArchiveStore(dir)
+    const lastDetail = store.readStepDetail(id, 3)
+    const fresh = new WorkbenchEngine({ dataDir: dir })
+    const state = fresh.getOrCreateSession(id)
+    assert.deepEqual(state.snapshots.map(s => s.turn), [1, 2])
+    assert.equal(state.stats.totalModelCalls, 2)
+    assert.deepEqual(store.readStepDetail(id, 2), { ...lastDetail, turn: 2 })
+    assert.equal(existsSync(join(dir, id, 'steps', 'step-3.json')), false)
+    const withoutNative = fresh.computeCostSummary(state)
+    assert.equal(withoutNative.overallCacheHitRate, 0.9)
+    const nativeDir = join(root, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(nativeDir, { recursive: true })
+    writeFileSync(join(nativeDir, `${id}.json`), JSON.stringify({ record: { rows: { tokenUsage: { val: { totals: { uncachedInputTokens: 102940, cacheReadTokens: 198144, cacheWriteTokens: 0, outputTokens: 3000 } } } } } }))
+    const summary = fresh.computeCostSummary(state)
+    assert.equal(summary.totalPromptTokens, 301084)
+    assert.equal(summary.overallCacheHitRate, 198144 / 301084)
+    assert.equal(summary.totalOutputTokens, 3000)
+    assert.equal(summary.dshTotalsSynced, true)
+    assert.equal(summary.apiMeasuredSteps, 1)
+    assert.ok(summary.actualTotalCostCny > 0 && Number.isFinite(summary.baselineTotalCostCny))
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
