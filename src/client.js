@@ -666,28 +666,6 @@ window.__ModuleLoader__.load({
                   ),
             ),
           ),
-
-          h('div', { className: 'cw-card' },
-            h('div', { className: 'cw-card-head', style: { marginBottom: '6px' } },
-              h('h3', { className: 'cw-card-title' }, '占用较大的活跃步骤'),
-              h('span', { className: 'cw-card-sub' }, '按 Token 数从高到低'),
-            ),
-            (data.largestRounds || []).length === 0
-              ? h('div', { className: 'cw-card-sub' }, '暂无活跃步骤。')
-              : data.largestRounds.map(r =>
-                  h('div', { key: r.round, className: 'cw-row' },
-                    h('div', { className: 'cw-row-main' },
-                      h('div', { className: 'cw-row-title' }, `第 ${r.round} 步 · ${fmtK(r.tokens)} Token`),
-                      h('div', { className: 'cw-row-preview' }, r.preview),
-                    ),
-                    h('button', {
-                      className: 'cw-btn',
-                      disabled: busy,
-                      onClick: () => postAction('/pin', { round: r.round, label: `固定第 ${r.round} 步` }),
-                    }, '固定此步'),
-                  ),
-                ),
-          ),
         ),
       )
     }

@@ -18,7 +18,7 @@ export function buildWorkbenchSystemPrompt(config: WorkbenchConfig): string {
     '- Your initial task prompt stays on the desk. Every completed agent step (your action + its tool results) gets a permanent step ID (`#s1`, `#s2`, …) and is archived verbatim on disk. Step IDs never shift after evictions, and nothing is ever permanently deleted.',
     '- Because numbering is per step, you can evict earlier finished steps mid-task during a long tool loop without waiting for the user to reply.',
     '- You have three core capabilities (4 tools):',
-    `  - \`wb_evict(from_round, to_round, title, note, force?)\`: takes finished steps off your desk and leaves your semantic note in their place. To keep a step in the middle, evict around it. Under ${minEvictK} tokens it is refused unless \`force=true\`.`,
+    `  - \`wb_evict(from_round, to_round, title, note, force?)\`: takes finished steps off your desk and leaves your semantic note in their place. To keep a step in the middle, evict around it. Under ${minEvictK} tokens it returns a reminder (with downstream cache-reset cost) first; pass \`force=true\` if you still want to clear that noise right away.`,
     '  - `wb_pin(round, lines?, label?)`: copies verbatim lines (e.g. `"10-45"`) or a whole step into a pinned block in the stable prefix; `wb_evict` cannot remove it and 95% fallback compaction keeps it verbatim. Pinning an evicted step brings those exact lines back.',
     '  - `wb_unpin(pin_id)`: removes a pinned block when no longer needed.',
     '  - `wb_retrieve(round, start_line?, end_line?)`: reads the exact original archived lines of any step back onto the tail of your desk when your hypothesis changes.',

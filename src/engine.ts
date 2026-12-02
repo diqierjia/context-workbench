@@ -858,12 +858,19 @@ export class WorkbenchEngine {
       }
     }
 
+    let tokensAfterEvict = 0
+    for (const rec of this.getActiveOnDeskRounds(state)) {
+      if (rec.round > toRound) {
+        tokensAfterEvict += rec.tokens
+      }
+    }
+
     if (originalTokens < this.config.minEvictTokens && !input.force) {
       state.stats.evictRejectedCount++
       this.store.saveState(state)
       return {
         ok: false,
-        message: `Refused: #s${fromRound}–#s${toRound} is only ${originalTokens} tokens (minimum ${this.config.minEvictTokens}). Batch more steps or pass force=true.`,
+        message: `Reminder: #s${fromRound}–#s${toRound} is only ${originalTokens} tokens (recommended minimum ${this.config.minEvictTokens}), and evicting it will reset ~${tokensAfterEvict} tokens of downstream prompt cache. Prefer batching more steps — or if you still want to remove this noise now, call wb_evict again with force=true.`,
         largestRounds: this.getLargestActiveRounds(state),
       }
     }
@@ -895,13 +902,6 @@ export class WorkbenchEngine {
       estimatedCacheRecomputeTokens: 0,
     })
     const noteTokens = estimateTokens(renderedNote)
-
-    let tokensAfterEvict = 0
-    for (const rec of this.getActiveOnDeskRounds(state)) {
-      if (rec.round > toRound) {
-        tokensAfterEvict += rec.tokens
-      }
-    }
 
     // Apply native DSH surfaceOp replace when running inside a live DSH session
     let surfaceApplied = false

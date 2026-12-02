@@ -57,6 +57,10 @@ function deepFreeze<T>(obj: T): T {
   return obj
 }
 
+test('client omits the largest active steps card', () => {
+  assert.doesNotMatch(readFileSync(join(process.cwd(), 'src/client.js'), 'utf8'), /占用较大的活跃步骤/)
+})
+
 class MockDshSession implements DshSessionLike {
   readonly id: string
   private readonly log: DshSessionEvent[] = []
@@ -190,6 +194,32 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   const preStepHooks = listeners.get('agent/pre-step') || []
   const assembleHooks = listeners.get('system-prompt/assemble') || []
   const streamHooks = listeners.get('llm/stream') || []
+
+  // A small finished step is left on the surface until force is explicitly supplied.
+  const smallSession = new MockDshSession('small-evict', sessionEventHooks)
+  for (const [step, text] of [[1, 'tiny'], [2, 'Downstream cache content '.repeat(20)], [3, 'current']] as const) {
+    smallSession.append(
+      'assistant/message',
+      { turn: 1, step, message: { id: `small-${step}`, role: 'assistant', content: [{ type: 'text', text }], source: { kind: 'model', provider: 'p', model: 'm' } } },
+      { surfaceOp: 'append' },
+    )
+  }
+  const smallEvict = registeredTools.get('wb_evict')!
+  const smallArgs = { from_round: 1, to_round: 1, title: 'Small step', note: 'Tiny step removed.' }
+  const beforeSurface = smallSession.surface.nodes
+  const reminder = String(await smallEvict.execute(smallArgs, { agent: { session: smallSession } }))
+  const smallState = new SidecarArchiveStore(dir).loadState('small-evict')!
+  assert.ok(smallState.rounds[1].tokens < 20)
+  const downstreamTokens = Object.values(smallState.rounds).filter(r => r.round > 1 && !r.compacted).reduce((sum, r) => sum + r.tokens, 0)
+  assert.ok(downstreamTokens > 0)
+  assert.match(reminder, /^Reminder:/)
+  assert.ok(reminder.includes(`reset ~${downstreamTokens} tokens of downstream prompt cache`))
+  assert.match(reminder, /force=true/)
+  assert.deepEqual(smallSession.surface.nodes, beforeSurface)
+  assert.equal(smallState.evictions.length, 0)
+  const forced = String(await smallEvict.execute({ ...smallArgs, force: true }, { agent: { session: smallSession } }))
+  assert.match(forced, /^Evicted #s1–#s1 as ev-1/)
+  assert.ok(!smallSession.deriveMessages().some(m => JSON.stringify(m.content).includes('tiny')))
 
   const session = new MockDshSession('demo-sess', sessionEventHooks)
 
