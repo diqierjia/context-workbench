@@ -103,7 +103,7 @@ export function renderWorkbenchReplayHtml(
   .divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
   .scrubber {
     display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-    margin-bottom: 12px; padding: 8px 12px;
+    margin-top: 14px; padding: 8px 12px;
     background: #faf9f6; border: 1px solid #eceae4; border-radius: 10px;
   }
   .scrubber input[type=range] { flex: 1; min-width: 120px; accent-color: #0f766e; cursor: pointer; }
@@ -223,6 +223,11 @@ export function renderWorkbenchReplayHtml(
       <h2 id="turnTitle" style="font-size:13.5px">内容构成</h2>
       <span class="card-sub" id="turnMeta"></span>
     </div>
+    <div class="bar-wrap">
+      <div class="bar" id="deskBar"></div>
+      <div class="bar-scale" id="deskBarScale"></div>
+    </div>
+    <div class="seg-pills" id="deskLegend"></div>
     <div class="scrubber" data-playback-bar="true">
       <button type="button" class="play-btn" id="playBtn">▶ 播放回放</button>
       <button type="button" class="step-btn" id="prevBtn" title="上一步">‹</button>
@@ -231,11 +236,6 @@ export function renderWorkbenchReplayHtml(
       <button type="button" class="step-btn" id="speedBtn" title="切换倍速">1x</button>
       <span class="play-meta" id="playMeta"></span>
     </div>
-    <div class="bar-wrap">
-      <div class="bar" id="deskBar"></div>
-      <div class="bar-scale" id="deskBarScale"></div>
-    </div>
-    <div class="seg-pills" id="deskLegend"></div>
     <div id="detailDrawerHost"></div>
   </div>
 

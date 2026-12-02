@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const API_BASE = '/api/context-workbench'
-    const STYLE_ID = 'cw-dsh-styles-v8'
+    const STYLE_ID = 'cw-dsh-styles-v9'
 
     const SEGMENTS = [
       { key: 'system', label: '系统提示', color: '#475569', sum: b => b.systemTokens || 0 },
@@ -115,7 +115,7 @@ window.__ModuleLoader__.load({
         .cw-divider { height: 1px; background: #f2f0eb; margin: 18px 0 16px; }
         .cw-playbar {
           display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-          margin-bottom: 12px; padding: 8px 12px;
+          margin-top: 14px; padding: 8px 12px;
           background: #faf9f6; border: 1px solid #eceae4; border-radius: 10px;
         }
         .cw-play-btn {
@@ -726,6 +726,51 @@ window.__ModuleLoader__.load({
                     `按实际长度比例展示 · 合计 ${fmtK(deskTokens)} / 峰值 ${fmtK(peakDeskTokens)}${activeUsage ? ` · 缓存命中 ${Math.round((activeUsage.cacheHitRate || 0) * 100)}% · 实际 ${fmtRmb(activeUsage.actualCostCny)} / 理论 ${fmtRmb(activeUsage.baselineCostCny)}` : ''}`,
                   ),
                 ),
+                h('div', { className: 'cw-bar-wrap' },
+                  h('div', { className: 'cw-bar', title: `当前 ${fmtK(deskTokens)} Token（满格标尺 ${fmtK(barScaleMax)} Token）` },
+                    breakdown && deskTokens > 0
+                      ? SEGMENTS.map(seg => {
+                          const val = seg.sum(breakdown)
+                          if (val <= 0) return null
+                          const isDim = selectedSeg && selectedSeg !== seg.key
+                          return h('div', {
+                            key: seg.key,
+                            className: `cw-seg${isDim ? ' is-dim' : ''}`,
+                            title: `${seg.label}：${fmtK(val)} Token（占当前 ${Math.round((val / deskTokens) * 100)}%，点击查看详情）`,
+                            onClick: () => toggleSeg(seg.key, true),
+                            style: { width: `${Math.min(100, (val / barScaleMax) * 100)}%`, background: seg.color },
+                          })
+                        })
+                      : null,
+                  ),
+                  h('div', { className: 'cw-bar-scale' },
+                    h('span', null, '0'),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.25))),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.5))),
+                    h('span', null, fmtK(Math.round(barScaleMax * 0.75))),
+                    h('span', null, `标尺 ${fmtK(barScaleMax)}`),
+                  ),
+                ),
+                h('div', { className: 'cw-seg-pills' },
+                  SEGMENTS.map(seg => {
+                    const val = breakdown ? seg.sum(breakdown) : 0
+                    const ratio = deskTokens > 0 ? Math.round((val / deskTokens) * 100) : 0
+                    const isActive = selectedSeg === seg.key
+                    const isEmpty = val <= 0
+                    return h('button', {
+                      key: seg.key,
+                      type: 'button',
+                      className: `cw-seg-btn${isActive ? ' is-active' : ''}${isEmpty ? ' is-empty' : ''}`,
+                      disabled: isEmpty && !isActive,
+                      onClick: () => toggleSeg(seg.key, !isEmpty),
+                      title: isEmpty ? `${seg.label}：本步为 0` : `点击查看本步「${seg.label}」具体内容`,
+                    },
+                      h('i', { className: 'cw-swatch', style: { background: seg.color } }),
+                      h('span', null, `${seg.label} ${fmtK(val)}${val > 0 ? ` (${ratio}%)` : ''}`),
+                      !isEmpty ? h('span', { style: { fontSize: '10px', color: '#78716c', marginLeft: '2px' } }, isActive ? '▴' : '▾') : null,
+                    )
+                  }),
+                ),
                 snaps.length > 1
                   ? h('div', { className: 'cw-playbar', 'data-playback-bar': 'true' },
                       h('button', {
@@ -764,53 +809,8 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'cw-play-meta' }, `第 ${activeSnap?.turn ?? 0} / ${snaps[snaps.length - 1]?.turn ?? snaps.length} 步`),
                     )
                   : null,
-                h('div', { className: 'cw-bar-wrap' },
-                  h('div', { className: 'cw-bar', title: `当前 ${fmtK(deskTokens)} Token（满格标尺 ${fmtK(barScaleMax)} Token）` },
-                    breakdown && deskTokens > 0
-                      ? SEGMENTS.map(seg => {
-                          const val = seg.sum(breakdown)
-                          if (val <= 0) return null
-                          const isDim = selectedSeg && selectedSeg !== seg.key
-                          return h('div', {
-                            key: seg.key,
-                            className: `cw-seg${isDim ? ' is-dim' : ''}`,
-                            title: `${seg.label}：${fmtK(val)} Token（占当前 ${Math.round((val / deskTokens) * 100)}%，点击查看详情）`,
-                            onClick: () => toggleSeg(seg.key, true),
-                            style: { width: `${Math.min(100, (val / barScaleMax) * 100)}%`, background: seg.color },
-                          })
-                        })
-                      : null,
-                  ),
-                  h('div', { className: 'cw-bar-scale' },
-                    h('span', null, '0'),
-                    h('span', null, fmtK(Math.round(barScaleMax * 0.25))),
-                    h('span', null, fmtK(Math.round(barScaleMax * 0.5))),
-                    h('span', null, fmtK(Math.round(barScaleMax * 0.75))),
-                    h('span', null, `标尺 ${fmtK(barScaleMax)}`),
-                  ),
-                ),
               )
             })(),
-            h('div', { className: 'cw-seg-pills' },
-              SEGMENTS.map(seg => {
-                const val = breakdown ? seg.sum(breakdown) : 0
-                const ratio = deskTokens > 0 ? Math.round((val / deskTokens) * 100) : 0
-                const isActive = selectedSeg === seg.key
-                const isEmpty = val <= 0
-                return h('button', {
-                  key: seg.key,
-                  type: 'button',
-                  className: `cw-seg-btn${isActive ? ' is-active' : ''}${isEmpty ? ' is-empty' : ''}`,
-                  disabled: isEmpty && !isActive,
-                  onClick: () => toggleSeg(seg.key, !isEmpty),
-                  title: isEmpty ? `${seg.label}：本步为 0` : `点击查看本步「${seg.label}」具体内容`,
-                },
-                  h('i', { className: 'cw-swatch', style: { background: seg.color } }),
-                  h('span', null, `${seg.label} ${fmtK(val)}${val > 0 ? ` (${ratio}%)` : ''}`),
-                  !isEmpty ? h('span', { style: { fontSize: '10px', color: '#78716c', marginLeft: '2px' } }, isActive ? '▴' : '▾') : null,
-                )
-              }),
-            ),
             selectedSeg
               ? (() => {
                   const segMeta = SEGMENTS.find(s => s.key === selectedSeg)
