@@ -615,5 +615,17 @@ test('historical retries are pruned with details remapped and native totals alig
     assert.equal(summary.dshTotalsSynced, true)
     assert.equal(summary.apiMeasuredSteps, 1)
     assert.ok(summary.actualTotalCostCny > 0 && Number.isFinite(summary.baselineTotalCostCny))
+    // Regression: legacy step without `usage` before a DeepSeek step must use DeepSeek pricing (¥2/1M),
+    // never DEFAULT_PRICING (¥14.4/1M) which would wildly inflate baselineTotalCostCny.
+    const legacyState = fresh.getOrCreateSession(id)
+    delete legacyState.snapshots[0].usage
+    legacyState.snapshots[0].deskTokens = 20_000
+    legacyState.snapshots[0].rawTokens = 20_000
+    const legacySummary = fresh.computeCostSummary(legacyState)
+    assert.equal(legacySummary.pricingLabel, 'DeepSeek')
+    assert.ok(
+      legacySummary.baselineTotalCostCny < 0.35,
+      `expected DeepSeek-priced baseline < ¥0.35, got ¥${legacySummary.baselineTotalCostCny}`,
+    )
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

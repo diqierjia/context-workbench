@@ -1726,6 +1726,14 @@ export class WorkbenchEngine {
     for (const snap of original) this.store.deleteStepDetail(state.sessionId, snap.turn)
     kept.forEach((snap, i) => {
       snap.turn = i + 1
+      if (i > 0) {
+        const gapSec = (Date.parse(snap.timestamp) - Date.parse(kept[i - 1].timestamp)) / 1000
+        if (Number.isFinite(gapSec) && gapSec >= this.config.cacheTtlSeconds) {
+          snap.cacheLikelyExpired = true
+        }
+      } else {
+        snap.cacheLikelyExpired = false
+      }
       const detail = details[i]
       if (detail) this.store.writeStepDetail(state.sessionId, snap.turn, { ...detail, turn: snap.turn })
     })
@@ -1736,16 +1744,26 @@ export class WorkbenchEngine {
     this.store.saveState(state)
   }
 
-  private readDshTotals(sessionId: string): NormalizedUsage | null {
+  private readDshProjCache(sessionId: string): { totals: NormalizedUsage | null; model?: string } {
     try {
       // Only use a safe filename; never allow a session ID to escape the native sessions directory.
       const file = join(dirname(this.config.dataDir), 'storages', 'session_projcache', 'sessions', `${sanitizeSessionId(sessionId)}.json`)
-      const totals = JSON.parse(readFileSync(file, 'utf8'))?.record?.rows?.tokenUsage?.val?.totals
+      const rows = JSON.parse(readFileSync(file, 'utf8'))?.record?.rows
+      const model =
+        (typeof rows?.modelSelection?.val?.lastUsed?.model === 'string' && rows.modelSelection.val.lastUsed.model) ||
+        (typeof rows?.contextTimeline?.val?.model === 'string' && rows.contextTimeline.val.model) ||
+        undefined
+      const totals = rows?.tokenUsage?.val?.totals
       const keys = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'] as const
-      if (!totals || !keys.every(k => typeof totals[k] === 'number' && Number.isFinite(totals[k]) && totals[k] >= 0)) return null
+      if (!totals || !keys.every(k => typeof totals[k] === 'number' && Number.isFinite(totals[k]) && totals[k] >= 0)) {
+        return { totals: null, model }
+      }
       const totalPromptTokens = totals.uncachedInputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
-      return { ...totals, totalPromptTokens, cacheHitRate: totalPromptTokens ? totals.cacheReadTokens / totalPromptTokens : 0, source: 'api' }
-    } catch { return null }
+      return {
+        model,
+        totals: { ...totals, totalPromptTokens, cacheHitRate: totalPromptTokens ? totals.cacheReadTokens / totalPromptTokens : 0, source: 'api' },
+      }
+    } catch { return { totals: null } }
   }
 
   /**
@@ -1783,17 +1801,12 @@ export class WorkbenchEngine {
     const pricing = resolveModelPricing(effectiveModel)
     const actualCostCny = computeUsageCostCny(normalized, pricing)
 
-    // Scale counterfactual saved tokens into the real API token scale for apples-to-apples baseline cost
-    const rawScale =
-      snap.deskTokens > 0 && normalized.totalPromptTokens > 0
-        ? normalized.totalPromptTokens / snap.deskTokens
-        : 1
-    const scale = Math.min(2.0, Math.max(0.5, rawScale))
-    const savedScaled = Math.round(snap.breakdown.savedTokens * scale)
+    // Add savedTokens directly (do NOT scale by totalPrompt/deskTokens, which would inflate savedTokens
+    // by fixed tool-schema overhead whenever deskTokens shrinks after eviction).
     const prevBaselinePrompt = prevSnap?.usage?.baselinePromptTokens ?? prevSnap?.rawTokens ?? 0
     const baselinePromptTokens = Math.max(
       prevBaselinePrompt,
-      normalized.totalPromptTokens + savedScaled,
+      normalized.totalPromptTokens + snap.breakdown.savedTokens,
     )
 
     const baselineCalc = computeBaselineStepCostCny({
@@ -1838,7 +1851,15 @@ export class WorkbenchEngine {
   computeCostSummary(state: WorkbenchSessionState): SessionCostSummary {
     this.pruneZeroUsageRetrySnapshots(state)
     const routed = this.routedModels.get(state.sessionId)
-    let latestModel = routed?.model
+    const projCache = this.readDshProjCache(state.sessionId)
+    // Pre-resolve the session model BEFORE iterating snapshots so earlier legacy steps
+    // are never mispriced with the expensive fallback default rate.
+    let latestModel =
+      routed?.model ||
+      [...state.snapshots].reverse().find(s => s.usage?.model)?.usage?.model ||
+      projCache.model
+    const sessionPricing = resolveModelPricing(latestModel)
+
     let totalPromptTokens = 0
     let totalCacheReadTokens = 0
     let totalCacheWriteTokens = 0
@@ -1847,68 +1868,83 @@ export class WorkbenchEngine {
     let actualTotalCostCny = 0
     let baselineTotalCostCny = 0
     let apiMeasuredSteps = 0
-    let apiPromptSum = 0, apiCacheReadSum = 0, apiBaselineCost = 0, estimatedBaselineCost = 0, estPromptSum = 0
+    let apiPromptSum = 0
+    let apiCacheReadSum = 0
+    let apiOutputSum = 0
+    let apiBaselineCost = 0
+    let estimatedBaselineCost = 0
+    let estPromptSum = 0
 
     let prevBaselinePrompt = 0
     for (let i = 0; i < state.snapshots.length; i++) {
       const snap = state.snapshots[i]
+      const gapSec =
+        i > 0 ? (Date.parse(snap.timestamp) - Date.parse(state.snapshots[i - 1].timestamp)) / 1000 : 0
+      const stepCacheExpired =
+        i > 0 && ((Number.isFinite(gapSec) && gapSec >= this.config.cacheTtlSeconds) || snap.cacheLikelyExpired)
+
       if (snap.usage) {
         if (snap.usage.model) latestModel = snap.usage.model
         const pricing = resolveModelPricing(snap.usage.model || latestModel)
-        // Seamlessly upgrade any legacy v0.1.4 USD snapshot into RMB from its exact token counts
-        if (snap.usage.currency !== 'CNY' || typeof snap.usage.actualCostCny !== 'number') {
-          const norm: NormalizedUsage = {
-            uncachedInputTokens: snap.usage.uncachedInputTokens,
-            cacheReadTokens: snap.usage.cacheReadTokens,
-            cacheWriteTokens: snap.usage.cacheWriteTokens,
-            outputTokens: snap.usage.outputTokens,
-            totalPromptTokens: snap.usage.totalPromptTokens,
-            cacheHitRate: snap.usage.cacheHitRate,
-            source: snap.usage.source,
-          }
-          const basePrompt = Math.max(prevBaselinePrompt, snap.usage.baselinePromptTokens || snap.rawTokens)
-          const baseCalc = computeBaselineStepCostCny({
-            baselinePromptTokens: basePrompt,
-            prevBaselinePromptTokens: prevBaselinePrompt,
-            outputTokens: snap.usage.outputTokens,
-            cacheLikelyExpired: snap.cacheLikelyExpired,
-            isFirstStep: i === 0,
-            pricing,
-            actualUsedCacheWrite: snap.usage.cacheWriteTokens > 0,
-          })
-          snap.usage.currency = 'CNY'
-          snap.usage.pricingLabel = pricing.label
-          snap.usage.inputPerMillion = pricing.inputPerMillion
-          snap.usage.cacheReadPerMillion = pricing.cacheReadPerMillion
-          snap.usage.cacheWritePerMillion = pricing.cacheWritePerMillion
-          snap.usage.outputPerMillion = pricing.outputPerMillion
-          snap.usage.actualCostCny = computeUsageCostCny(norm, pricing)
-          snap.usage.baselinePromptTokens = basePrompt
-          snap.usage.baselineCacheReadTokens = baseCalc.baselineCacheReadTokens
-          snap.usage.baselineCostCny = baseCalc.baselineCostCny
+        const basePrompt = Math.max(
+          prevBaselinePrompt,
+          snap.usage.totalPromptTokens + snap.breakdown.savedTokens,
+        )
+        const norm: NormalizedUsage = {
+          uncachedInputTokens: snap.usage.uncachedInputTokens,
+          cacheReadTokens: snap.usage.cacheReadTokens,
+          cacheWriteTokens: snap.usage.cacheWriteTokens,
+          outputTokens: snap.usage.outputTokens,
+          totalPromptTokens: snap.usage.totalPromptTokens,
+          cacheHitRate: snap.usage.cacheHitRate,
+          source: snap.usage.source,
         }
+        const baseCalc = computeBaselineStepCostCny({
+          baselinePromptTokens: basePrompt,
+          prevBaselinePromptTokens: prevBaselinePrompt,
+          outputTokens: snap.usage.outputTokens,
+          cacheLikelyExpired: stepCacheExpired,
+          isFirstStep: i === 0,
+          pricing,
+          actualUsedCacheWrite: snap.usage.cacheWriteTokens > 0,
+        })
+        const stepActualCny = computeUsageCostCny(norm, pricing)
+
+        // Keep snapshot usage fields fresh and consistent with current CNY pricing & real timestamp gaps
+        snap.cacheLikelyExpired = stepCacheExpired
+        snap.usage.currency = 'CNY'
+        snap.usage.pricingLabel = pricing.label
+        snap.usage.inputPerMillion = pricing.inputPerMillion
+        snap.usage.cacheReadPerMillion = pricing.cacheReadPerMillion
+        snap.usage.cacheWritePerMillion = pricing.cacheWritePerMillion
+        snap.usage.outputPerMillion = pricing.outputPerMillion
+        snap.usage.actualCostCny = stepActualCny
+        snap.usage.baselinePromptTokens = basePrompt
+        snap.usage.baselineCacheReadTokens = baseCalc.baselineCacheReadTokens
+        snap.usage.baselineCostCny = baseCalc.baselineCostCny
+
         totalPromptTokens += snap.usage.totalPromptTokens
         totalCacheReadTokens += snap.usage.cacheReadTokens
         totalCacheWriteTokens += snap.usage.cacheWriteTokens
         totalUncachedInputTokens += snap.usage.uncachedInputTokens
         totalOutputTokens += snap.usage.outputTokens
-        actualTotalCostCny += snap.usage.actualCostCny
-        baselineTotalCostCny += snap.usage.baselineCostCny
+        actualTotalCostCny += stepActualCny
+        baselineTotalCostCny += baseCalc.baselineCostCny
         if (snap.usage.source === 'api') {
           apiMeasuredSteps++
           apiPromptSum += snap.usage.totalPromptTokens
           apiCacheReadSum += snap.usage.cacheReadTokens
-          apiBaselineCost += snap.usage.baselineCostCny
+          apiOutputSum += snap.usage.outputTokens
+          apiBaselineCost += baseCalc.baselineCostCny
         } else {
           estPromptSum += snap.usage.totalPromptTokens
-          estimatedBaselineCost += snap.usage.baselineCostCny
+          estimatedBaselineCost += baseCalc.baselineCostCny
         }
-        prevBaselinePrompt = snap.usage.baselinePromptTokens
+        prevBaselinePrompt = basePrompt
       } else {
-        // Graceful fallback for legacy snapshots recorded before v0.1.4
-        const pricing = resolveModelPricing(latestModel)
+        // Graceful fallback for legacy snapshots recorded before v0.1.4 — always priced with resolved sessionPricing
         const prevDesk = i > 0 ? state.snapshots[i - 1].deskTokens : 0
-        const estCacheRead = i > 0 && !snap.cacheLikelyExpired ? Math.min(snap.deskTokens, prevDesk) : 0
+        const estCacheRead = i > 0 && !stepCacheExpired ? Math.min(snap.deskTokens, prevDesk) : 0
         const estUncached = Math.max(0, snap.deskTokens - estCacheRead)
         const estUsage: NormalizedUsage = {
           uncachedInputTokens: estUncached,
@@ -1924,9 +1960,9 @@ export class WorkbenchEngine {
           baselinePromptTokens: basePrompt,
           prevBaselinePromptTokens: prevBaselinePrompt,
           outputTokens: 0,
-          cacheLikelyExpired: snap.cacheLikelyExpired,
+          cacheLikelyExpired: stepCacheExpired,
           isFirstStep: i === 0,
-          pricing,
+          pricing: sessionPricing,
           actualUsedCacheWrite: false,
         })
         estPromptSum += estUsage.totalPromptTokens
@@ -1934,7 +1970,7 @@ export class WorkbenchEngine {
         totalPromptTokens += estUsage.totalPromptTokens
         totalCacheReadTokens += estUsage.cacheReadTokens
         totalUncachedInputTokens += estUsage.uncachedInputTokens
-        actualTotalCostCny += computeUsageCostCny(estUsage, pricing)
+        actualTotalCostCny += computeUsageCostCny(estUsage, sessionPricing)
         baselineTotalCostCny += baseCalc.baselineCostCny
         prevBaselinePrompt = basePrompt
       }
@@ -1942,10 +1978,15 @@ export class WorkbenchEngine {
 
     const pricing = resolveModelPricing(latestModel)
     let dshTotalsSynced = false
-    const native = apiMeasuredSteps < state.snapshots.length ? this.readDshTotals(state.sessionId) : null
+    const native = apiMeasuredSteps < state.snapshots.length ? projCache.totals : null
     if (native && native.totalPromptTokens > 0) {
-      const scale = estPromptSum > 0 ? Math.min(3, Math.max(0.5, Math.max(0, native.totalPromptTokens - apiPromptSum) / estPromptSum)) : 1
-      baselineTotalCostCny = apiBaselineCost + estimatedBaselineCost * scale
+      const scale =
+        estPromptSum > 0
+          ? Math.min(2.5, Math.max(0.5, Math.max(0, native.totalPromptTokens - apiPromptSum) / estPromptSum))
+          : 1
+      const missingOutputTokens = Math.max(0, native.outputTokens - apiOutputSum)
+      const missingOutputCost = (missingOutputTokens * pricing.outputPerMillion) / 1_000_000
+      baselineTotalCostCny = apiBaselineCost + estimatedBaselineCost * scale + missingOutputCost
       totalPromptTokens = native.totalPromptTokens
       totalCacheReadTokens = native.cacheReadTokens
       totalCacheWriteTokens = native.cacheWriteTokens
