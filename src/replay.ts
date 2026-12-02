@@ -159,23 +159,24 @@ export function renderWorkbenchReplayHtml(
     font-size: 11.5px; line-height: 1.6; color: #292524;
     white-space: pre-wrap; word-break: break-word; max-height: 300px; overflow: auto;
   }
-  .cols { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; }
-  @media (max-width: 820px) { .cols { grid-template-columns: 1fr; } }
-  .note-card { background: #fffdf7; border: 1px solid #f0e8d5; border-radius: 12px; padding: 15px 17px; margin-bottom: 12px; }
+  .cols { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 20px; }
+  .cols > * { min-width: 0; }
+  @media (max-width: 960px) { .cols { grid-template-columns: minmax(0, 1fr); } }
+  .note-card { background: #fffdf7; border: 1px solid #f0e8d5; border-radius: 12px; padding: 15px 17px; margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
   .note-card:last-child { margin-bottom: 0; }
-  .pin-card { background: #fafaf9; border: 1px solid #eceae4; border-radius: 12px; padding: 15px 17px; margin-bottom: 12px; }
+  .pin-card { background: #fafaf9; border: 1px solid #eceae4; border-radius: 12px; padding: 15px 17px; margin-bottom: 12px; min-width: 0; overflow-wrap: anywhere; }
   .pin-card:last-child { margin-bottom: 0; }
-  .item-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; color: #1c1917; }
+  .item-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; color: #1c1917; flex-wrap: wrap; min-width: 0; }
   .pill-amber { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #fef3c7; color: #92400e; font-weight: 500; }
   .pill-rose { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #ffe4e6; color: #9f1239; font-weight: 500; }
-  .body { font-size: 13px; color: #44403c; margin: 8px 0 10px; line-height: 1.65; white-space: pre-wrap; }
+  .body { font-size: 13px; color: #44403c; margin: 8px 0 10px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
   .quote {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 11.5px; line-height: 1.6; color: #44403c;
     background: #ffffff; border: 1px solid #eceae4; border-radius: 8px;
-    padding: 10px 12px; margin: 9px 0 10px; white-space: pre-wrap;
+    padding: 10px 12px; margin: 9px 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
   }
-  .foot { display: flex; justify-content: space-between; font-size: 11.5px; color: #a8a29e; flex-wrap: wrap; gap: 6px; }
+  .foot { display: flex; justify-content: space-between; font-size: 11.5px; color: #a8a29e; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; word-break: break-word; }
 </style>
 </head>
 <body>

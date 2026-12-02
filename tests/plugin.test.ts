@@ -585,7 +585,9 @@ test('pricing helpers compute exact RMB cache hit rate, actual cost, counterfact
   assert.match(clientSrc, /不用工作台理论花费/)
   assert.ok(!clientSrc.includes('原始累加体积'), 'client.js should not render redundant raw volume card')
   assert.ok(!clientSrc.includes('累计收走 / 固定取回'), 'client.js should not render redundant evict/pin summary card')
-  assert.match(clientSrc, /cw-dsh-styles-v9/)
+  assert.match(clientSrc, /cw-dsh-styles-v\d+/)
+  assert.match(clientSrc, /minmax\(0, 1\.15fr\)/)
+  assert.match(clientSrc, /overflow-wrap: anywhere/)
   assert.ok(clientSrc.indexOf('data-playback-bar') > clientSrc.indexOf("className: 'cw-seg-pills'"), 'playback bar should appear below breakdown pills')
   assert.match(clientSrc, /cw-detail-drawer/)
   assert.match(clientSrc, /\/step\//)
@@ -710,7 +712,7 @@ test('consolidates surface notes without double-counting and rejects partial ove
 
 test('client retains dense chart fixes', () => {
   const client = readFileSync(join(process.cwd(), 'src/client.js'), 'utf8')
-  assert.match(client, /cw-dsh-styles-v9/)
+  assert.match(client, /cw-dsh-styles-v\d+/)
   assert.match(client, /visibleTicks/)
   for (const marker of ['barScaleMax', 'data-playback-bar', '播放回放']) assert.ok(client.includes(marker))
 })
