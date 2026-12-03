@@ -63,7 +63,6 @@ test('Real @deepseek-ai/dsh-session integration: wb_evict surfaceOp replace & ag
 
   const dispose = apply(mockCtx, {
     dataDir: dir,
-    minEvictTokens: 20,
     contextWindowTokens: 10_000,
     warnThresholdRatio: 0.3,
   })

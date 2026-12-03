@@ -48,7 +48,6 @@ export interface EvictInput {
   to_round: number
   title: string
   note: string
-  force?: boolean
   dshSession?: DshSessionLike
 }
 
@@ -918,16 +917,6 @@ export class WorkbenchEngine {
       }
     }
 
-    if (deskReplacedTokens < this.config.minEvictTokens && !input.force) {
-      state.stats.evictRejectedCount++
-      this.store.saveState(state)
-      return {
-        ok: false,
-        message: `Reminder: #s${fromRound}–#s${toRound} is only ${deskReplacedTokens} tokens (recommended minimum ${this.config.minEvictTokens}), and evicting it will reset ~${tokensAfterEvict} tokens of downstream prompt cache. Prefer batching more steps — or if you still want to remove this noise now, call wb_evict again with force=true.`,
-        largestRounds: this.getLargestActiveRounds(state),
-      }
-    }
-
     const title = (input.title || `Steps #s${fromRound}-${toRound}`).trim()
     const note = (input.note || '').trim()
     if (!note) {
@@ -1058,11 +1047,14 @@ export class WorkbenchEngine {
     state.updatedAt = nowIso
     this.store.saveState(state)
 
+    const mergedCount = overlapping.length
+    const netDelta = noteTokens - deskReplacedTokens
+    const deltaStr = netDelta <= 0 ? `saved ${-netDelta}` : `+${netDelta}`
     return {
       ok: true,
-      message: overlapping.length > 0
-        ? `Consolidated #s${fromRound}–#s${toRound} (merged ${overlapping.map(e => e.id).join(', ')}) into ${noteId}: ${deskReplacedTokens} -> ${noteTokens} tok (net saved ${Math.max(0, deskReplacedTokens - noteTokens)} tok on desk). Original rounds remain archived.`
-        : `Evicted #s${fromRound}–#s${toRound} as ${noteId} ("${title}"): ${deskReplacedTokens} -> ${noteTokens} tok (saved ${Math.max(0, deskReplacedTokens - noteTokens)} tok/step; archive: ${archiveFiles.join(', ')}).`,
+      message: mergedCount > 0
+        ? `Evicted #s${fromRound}–#s${toRound} as ${noteId} ("${title}"), merged ${mergedCount} prior note(s): ${deskReplacedTokens} -> ${noteTokens} tok (${deltaStr} tok/step; cache reset ~${tokensAfterEvict} tok; archive: ${archiveFiles.join(', ')}).`
+        : `Evicted #s${fromRound}–#s${toRound} as ${noteId} ("${title}"): ${deskReplacedTokens} -> ${noteTokens} tok (${deltaStr} tok/step; cache reset ~${tokensAfterEvict} tok; archive: ${archiveFiles.join(', ')}).`,
       note: evictNote,
       largestRounds: this.getLargestActiveRounds(state),
     }
@@ -1233,8 +1225,9 @@ export class WorkbenchEngine {
       estimatedDeskTokens += estimateMessageTokens(m)
     }
 
+    const contextWindowTokens = this.getSessionContextWindowTokens(sessionId)
     const occupancyRatio =
-      this.config.contextWindowTokens > 0 ? estimatedDeskTokens / this.config.contextWindowTokens : 0
+      contextWindowTokens > 0 ? estimatedDeskTokens / contextWindowTokens : 0
     const pct = Math.round(occupancyRatio * 100)
 
     const lines: string[] = []
@@ -1250,12 +1243,16 @@ export class WorkbenchEngine {
     if (this.config.showUsageLine) {
       const parts = [
         `[Workbench | next #s${nextRound} | on desk: ${formatRoundRanges(activeRounds.map(r => r.round))}]`,
-        `desk ~${formatTokensK(estimatedDeskTokens)} / ${formatTokensK(this.config.contextWindowTokens)} (${pct}%)`,
+        `desk ~${formatTokensK(estimatedDeskTokens)} / ${formatTokensK(contextWindowTokens)} (${pct}%)`,
         `evicted: ${activeEvictions.length}`,
         `pins: ${state.pins.length}`,
       ]
+      const latestSnap = state.snapshots[state.snapshots.length - 1]
+      if (latestSnap?.usage?.source === 'api' && Number.isFinite(latestSnap.usage.cacheHitRate)) {
+        parts.push(`last cache hit: ${Math.round(latestSnap.usage.cacheHitRate * 100)}%`)
+      }
       if (cacheLikelyExpired) {
-        parts.push('cache idle-expired (good tidy window)')
+        parts.push('cache idle-expired')
       }
       if (occupancyRatio >= this.config.warnThresholdRatio) {
         const largest = this.getLargestActiveRounds(state, 3)
@@ -1536,8 +1533,9 @@ export class WorkbenchEngine {
     )
     const rawUnprojectedTokens = totalDeskTokens + evictionNetSaved + (state.compactedTokensShadowed ?? 0)
     const savedTokens = Math.max(0, rawUnprojectedTokens - totalDeskTokens)
+    const contextWindowTokens = this.getSessionContextWindowTokens(sessionId)
     const occupancyRatio =
-      this.config.contextWindowTokens > 0 ? totalDeskTokens / this.config.contextWindowTokens : 0
+      contextWindowTokens > 0 ? totalDeskTokens / contextWindowTokens : 0
 
     const breakdown: DeskBreakdown = {
       systemTokens,
@@ -1891,11 +1889,21 @@ export class WorkbenchEngine {
     }
   }
 
-  private readDshProjCache(sessionId: string): { totals: NormalizedUsage | null; model?: string; bucketCost?: number } {
+  getSessionContextWindowTokens(sessionId: string): number {
+    const state = this.getOrCreateSession(sessionId)
+    const contextWindow = this.readDshProjCache(sessionId).contextWindow
+    if (contextWindow !== undefined) state.contextWindowTokens = contextWindow
+    return state.contextWindowTokens && Number.isFinite(state.contextWindowTokens) && state.contextWindowTokens > 0
+      ? state.contextWindowTokens : this.config.contextWindowTokens
+  }
+
+  private readDshProjCache(sessionId: string): { totals: NormalizedUsage | null; model?: string; bucketCost?: number; contextWindow?: number } {
     try {
       // Only use a safe filename; never allow a session ID to escape the native sessions directory.
       const file = join(dirname(this.config.dataDir), 'storages', 'session_projcache', 'sessions', `${sanitizeSessionId(sessionId)}.json`)
       const rows = JSON.parse(readFileSync(file, 'utf8'))?.record?.rows
+      const rawWindow = rows?.contextPressure?.val?.contextWindow
+      const contextWindow = typeof rawWindow === 'number' && Number.isFinite(rawWindow) && Math.round(rawWindow) > 0 ? Math.round(rawWindow) : undefined
       const model =
         (typeof rows?.modelSelection?.val?.lastUsed?.model === 'string' && rows.modelSelection.val.lastUsed.model) ||
         (typeof rows?.contextTimeline?.val?.model === 'string' && rows.contextTimeline.val.model) ||
@@ -1930,12 +1938,13 @@ export class WorkbenchEngine {
       const totals = rows?.tokenUsage?.val?.totals ?? (bucketCost !== undefined ? bucketTotals : undefined)
       const keys = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'] as const
       if (!totals || !keys.every(k => typeof totals[k] === 'number' && Number.isFinite(totals[k]) && totals[k] >= 0)) {
-        return { totals: null, model, bucketCost }
+        return { totals: null, model, bucketCost, contextWindow }
       }
       const totalPromptTokens = totals.uncachedInputTokens + totals.cacheReadTokens + totals.cacheWriteTokens
       return {
         model,
         bucketCost,
+        contextWindow,
         totals: { ...totals, totalPromptTokens, cacheHitRate: totalPromptTokens ? totals.cacheReadTokens / totalPromptTokens : 0, source: 'api' },
       }
     } catch { return { totals: null } }

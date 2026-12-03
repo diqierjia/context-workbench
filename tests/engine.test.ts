@@ -16,7 +16,7 @@ test('WorkbenchEngine tracks step-granularity rounds mid-turn, includes initial 
     dataDir: dir,
     contextWindowTokens: 10_000,
     warnThresholdRatio: 0.5,
-    minEvictTokens: 200,
+
   })
 
   // Single user prompt followed by 3 agent steps (mid-turn tool loop, matching sglang experiments)

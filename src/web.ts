@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DshContextLike, DshWebServerLike } from './dsh-types.js'
 import type { WorkbenchEngine } from './engine.js'
 import { renderWorkbenchReplayHtml } from './replay.js'
+import { sanitizeSessionId } from './archive.js'
 
 const API_PREFIX = '/api/context-workbench'
 
@@ -41,6 +42,15 @@ export async function handleWorkbenchRequest(
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
+  try {
+    await dispatchWorkbenchRequest(engine, req, res)
+  } catch {
+    if (!res.headersSent) sendJson(res, 500, { ok: false, error: 'Internal server error' })
+    else res.end()
+  }
+}
+
+async function dispatchWorkbenchRequest(engine: WorkbenchEngine, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const method = (req.method || 'GET').toUpperCase()
   const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1')
   const pathname = parsedUrl.pathname.startsWith(API_PREFIX)
@@ -105,7 +115,14 @@ export async function handleWorkbenchRequest(
     return
   }
 
-  const sessionId = decodeURIComponent(sessionMatch[1])
+  let sessionId: string
+  try {
+    sessionId = decodeURIComponent(sessionMatch[1])
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error
+    sendJson(res, 400, { ok: false, error: 'Invalid session ID' })
+    return
+  }
   const rest = sessionMatch[2] || ''
 
   // GET /session/:id
@@ -114,7 +131,7 @@ export async function handleWorkbenchRequest(
     const state = engine.getOrCreateSession(sessionId)
     sendJson(res, 200, {
       ok: true,
-      contextWindowTokens: engine.config.contextWindowTokens,
+      contextWindowTokens: engine.getSessionContextWindowTokens(sessionId),
       warnThresholdRatio: engine.config.warnThresholdRatio,
       largestRounds: engine.getLargestActiveRounds(state, 5),
       costSummary: engine.computeCostSummary(state),
@@ -128,11 +145,11 @@ export async function handleWorkbenchRequest(
     const state = engine.getOrCreateSession(sessionId)
     const html = renderWorkbenchReplayHtml(
       state,
-      engine.config.contextWindowTokens,
+      engine.getSessionContextWindowTokens(sessionId),
       engine.computeCostSummary(state),
       engine.getStepDetailsForReplay(sessionId),
     )
-    sendHtml(res, 200, html, `workbench-replay-${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.html`)
+    sendHtml(res, 200, html, `workbench-replay-${sanitizeSessionId(sessionId)}.html`)
     return
   }
 

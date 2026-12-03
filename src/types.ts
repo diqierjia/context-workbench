@@ -10,9 +10,7 @@ export interface WorkbenchConfig {
   warnThresholdRatio: number
   /** Threshold ratio (0-1) for emergency compaction advisory. */
   compactionThresholdRatio: number
-  /** Minimum tokens required to evict a range unless force=true. */
-  minEvictTokens: number
-  /** Idle seconds after which prompt cache is likely expired (enables zero-penalty tidy suggestion). */
+  /** Idle seconds after which prompt cache is likely expired. */
   cacheTtlSeconds: number
   /** Whether to append the lightweight tail usage line on every model step. */
   showUsageLine: boolean
@@ -24,7 +22,6 @@ export const DEFAULT_CONFIG: WorkbenchConfig = {
   contextWindowTokens: 256_000,
   warnThresholdRatio: 0.70,
   compactionThresholdRatio: 0.95,
-  minEvictTokens: 1_000,
   cacheTtlSeconds: 300,
   showUsageLine: true,
 }
@@ -204,6 +201,7 @@ export interface SessionCostSummary {
 
 export interface WorkbenchSessionState {
   sessionId: string
+  contextWindowTokens?: number
   createdAt: string
   updatedAt: string
   lastModelCallAt?: string

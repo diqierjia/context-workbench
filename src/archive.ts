@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { StepDetail, WorkbenchSessionState } from './types.js'
 
 export function sanitizeSessionId(sessionId: string): string {
-  const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96)
+  if (sessionId === '.' || sessionId === '..') return 'default'
+  const cleaned = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.{2,}/g, '_').replace(/^\.+/, '').slice(0, 96)
   return cleaned || 'default'
 }
 
@@ -15,8 +16,17 @@ export class SidecarArchiveStore {
     mkdirSync(this.rootDir, { recursive: true })
   }
 
+  resolveSessionDir(sessionId: string): string {
+    const dir = resolve(this.rootDir, sanitizeSessionId(sessionId))
+    const rel = relative(this.rootDir, dir)
+    if (!rel || rel === '..' || rel.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`) || isAbsolute(rel)) {
+      throw new Error('Invalid session directory')
+    }
+    return dir
+  }
+
   getSessionDir(sessionId: string): string {
-    const dir = join(this.rootDir, sanitizeSessionId(sessionId))
+    const dir = this.resolveSessionDir(sessionId)
     mkdirSync(join(dir, 'rounds'), { recursive: true })
     return dir
   }
@@ -49,7 +59,7 @@ export class SidecarArchiveStore {
   }
 
   readStepDetail(sessionId: string, turn: number): StepDetail | null {
-    const filePath = join(this.getSessionDir(sessionId), 'steps', `step-${turn}.json`)
+    const filePath = join(this.resolveSessionDir(sessionId), 'steps', `step-${turn}.json`)
     if (!existsSync(filePath)) return null
     try {
       return JSON.parse(readFileSync(filePath, 'utf-8')) as StepDetail
@@ -80,7 +90,7 @@ export class SidecarArchiveStore {
     startLine?: number,
     endLine?: number,
   ): { text: string; totalLines: number; actualStart: number; actualEnd: number; archiveFile: string } | null {
-    const filePath = this.getRoundFilePath(sessionId, round)
+    const filePath = join(this.resolveSessionDir(sessionId), 'rounds', `s${round}.txt`)
     if (!existsSync(filePath)) return null
     const raw = readFileSync(filePath, 'utf-8')
     const allLines = raw.split('\n')
@@ -113,7 +123,7 @@ export class SidecarArchiveStore {
   }
 
   loadState(sessionId: string): WorkbenchSessionState | null {
-    const statePath = this.getStatePath(sessionId)
+    const statePath = join(this.resolveSessionDir(sessionId), 'workbench-state.json')
     if (!existsSync(statePath)) return null
     try {
       const parsed = JSON.parse(readFileSync(statePath, 'utf-8')) as WorkbenchSessionState

@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative, isAbsolute } from 'node:path'
+import { sanitizeSessionId } from '../src/archive.js'
+import { handleWorkbenchRequest } from '../src/web.js'
+import { renderWorkbenchReplayHtml } from '../src/replay.js'
 import { Readable } from 'node:stream'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { apply, createWorkbenchUserMessage, WorkbenchEngine, SidecarArchiveStore } from '../src/index.js'
@@ -182,7 +185,6 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   const dispose = apply(mockCtx, {
     dataDir: dir,
     enableOnlinePricing: false,
-    minEvictTokens: 20,
     contextWindowTokens: 2_000,
     warnThresholdRatio: 0.2,
   })
@@ -196,7 +198,7 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   const assembleHooks = listeners.get('system-prompt/assemble') || []
   const streamHooks = listeners.get('llm/stream') || []
 
-  // A small finished step is left on the surface until force is explicitly supplied.
+  // A small finished step can be evicted on the first call.
   const smallSession = new MockDshSession('small-evict', sessionEventHooks)
   for (const [step, text] of [[1, 'tiny'], [2, 'Downstream cache content '.repeat(20)], [3, 'current']] as const) {
     smallSession.append(
@@ -207,19 +209,17 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   }
   const smallEvict = registeredTools.get('wb_evict')!
   const smallArgs = { from_round: 1, to_round: 1, title: 'Small step', note: 'Tiny step removed.' }
-  const beforeSurface = smallSession.surface.nodes
-  const reminder = String(await smallEvict.execute(smallArgs, { agent: { session: smallSession } }))
+  assert.ok(!('force' in smallEvict.parameters.properties))
+  const beforeState = new SidecarArchiveStore(dir).loadState('small-evict')!
+  const originalTokens = beforeState.rounds[1].tokens
+  const downstreamTokens = Object.values(beforeState.rounds).filter(r => r.round > 1 && !r.compacted).reduce((sum, r) => sum + r.tokens, 0)
+  assert.ok(originalTokens < 20 && downstreamTokens > 0)
+  const result = String(await smallEvict.execute(smallArgs, { agent: { session: smallSession } }))
   const smallState = new SidecarArchiveStore(dir).loadState('small-evict')!
-  assert.ok(smallState.rounds[1].tokens < 20)
-  const downstreamTokens = Object.values(smallState.rounds).filter(r => r.round > 1 && !r.compacted).reduce((sum, r) => sum + r.tokens, 0)
-  assert.ok(downstreamTokens > 0)
-  assert.match(reminder, /^Reminder:/)
-  assert.ok(reminder.includes(`reset ~${downstreamTokens} tokens of downstream prompt cache`))
-  assert.match(reminder, /force=true/)
-  assert.deepEqual(smallSession.surface.nodes, beforeSurface)
-  assert.equal(smallState.evictions.length, 0)
-  const forced = String(await smallEvict.execute({ ...smallArgs, force: true }, { agent: { session: smallSession } }))
-  assert.match(forced, /^Evicted #s1–#s1 as ev-1/)
+  const noteTokens = smallState.evictions[0].noteTokens
+  assert.ok(noteTokens > originalTokens)
+  assert.match(result, /^Evicted #s1–#s1 as ev-1/)
+  assert.ok(result.includes(`${originalTokens} -> ${noteTokens} tok (+${noteTokens - originalTokens} tok/step; cache reset ~${downstreamTokens} tok;`))
   assert.ok(!smallSession.deriveMessages().some(m => JSON.stringify(m.content).includes('tiny')))
 
   const session = new MockDshSession('demo-sess', sessionEventHooks)
@@ -418,6 +418,8 @@ test('DSH plugin wiring: step-granularity mid-turn evict, cache-safe system prom
   assert.equal(parsed.costSummary.totalPromptTokens, 1_600)
   assert.equal(parsed.costSummary.totalCacheReadTokens, 1_200)
   assert.ok(Math.abs(parsed.costSummary.overallCacheHitRate - 0.75) < 1e-6)
+  const tailEngine = new WorkbenchEngine({ dataDir: dir, enableOnlinePricing: false })
+  assert.match(tailEngine.buildTailUsageMessage('demo-sess')?.content[0].text ?? '', /last cache hit: 75%/)
   assert.ok(parsed.costSummary.actualTotalCostCny > 0)
   assert.ok(parsed.costSummary.baselineTotalCostCny >= parsed.costSummary.actualTotalCostCny)
 
@@ -675,7 +677,7 @@ test('historical retries are pruned with details remapped and native totals alig
 
 test('consolidates surface notes without double-counting and rejects partial overlap', () => {
   const dir = mkdtempSync(join(tmpdir(), 'wb-merge-'))
-  const engine = new WorkbenchEngine({ dataDir: dir, minEvictTokens: 1 })
+  const engine = new WorkbenchEngine({ dataDir: dir })
   const session = new MockDshSession('merge', [(s, e) => engine.acceptSessionEvent(s, e)])
   session.append('system/message', { message: { role: 'system', content: 'system' } }, { surfaceOp: 'append' })
   const initial = 'Initial request preserved verbatim: αβγ.'
@@ -683,7 +685,7 @@ test('consolidates surface notes without double-counting and rejects partial ove
   for (let i = 1; i <= 5; i++) {
     session.append('assistant/message', { message: { role: 'assistant', content: `Step ${i} ${'large content '.repeat(200)}` } }, { surfaceOp: 'append' })
   }
-  const evict = (from_round: number, to_round: number) => engine.evict({ sessionId: session.id, dshSession: session, from_round, to_round, title: 'summary', note: 'short summary', force: true })
+  const evict = (from_round: number, to_round: number) => engine.evict({ sessionId: session.id, dshSession: session, from_round, to_round, title: 'summary', note: 'short summary' })
   assert.equal(evict(1, 2).ok, true)
   assert.match(engine.retrieve({ sessionId: session.id, round: 0 }).content ?? '', /Initial request preserved verbatim: αβγ\./)
   assert.ok(JSON.stringify(session.deriveMessages()).includes(initial))
@@ -698,7 +700,7 @@ test('consolidates surface notes without double-counting and rejects partial ove
   const beforeSaved = state.stats.evictTokensSaved
   const result = evict(1, 4)
   assert.equal(result.ok, true, result.message)
-  assert.match(result.message, /merged ev-1, ev-2/)
+  assert.match(result.message, /merged 2 prior note\(s\)/)
   assert.equal(old[0].mergedInto, 'ev-3')
   assert.equal(old[1].mergedInto, 'ev-3')
   assert.equal(result.note!.originalTokens, raw)
@@ -720,17 +722,17 @@ test('client retains dense chart fixes', () => {
 
 
 test('initial prompt is archived immediately and round zero can be pinned and evicted', () => {
-  const engine = new WorkbenchEngine({ dataDir: mkdtempSync(join(tmpdir(), 'wb-zero-')), minEvictTokens: 1 })
+  const engine = new WorkbenchEngine({ dataDir: mkdtempSync(join(tmpdir(), 'wb-zero-')) })
   const session = new MockDshSession('zero', [(s, e) => engine.acceptSessionEvent(s, e)])
   const initial = 'Original task: preserve αβγ verbatim.'
   session.append('user/message', { id: 'u', role: 'user', content: [{ type: 'text', text: initial }], source: { kind: 'user' } }, { surfaceOp: 'append' })
   assert.match(engine.buildTailUsageMessage(session.id)?.content[0].text ?? '', /next #s1 \| on desk: #s0/)
   assert.match(readFileSync(engine.store.getRoundFilePath(session.id, 0), 'utf8'), /preserve αβγ verbatim/)
   for (let i = 1; i <= 2; i++) session.append('assistant/message', { message: { role: 'assistant', content: `Step ${i}` } }, { surfaceOp: 'append' })
-  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 1, to_round: 1, title: 'step', note: 'note', force: true }).ok, true)
+  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 1, to_round: 1, title: 'step', note: 'note' }).ok, true)
   assert.ok(JSON.stringify(session.deriveMessages()).includes(initial))
   assert.equal(engine.pin({ sessionId: session.id, round: 0 }).ok, true)
-  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 0, to_round: 0, title: 'task', note: 'moved on', force: true }).ok, true)
+  assert.equal(engine.evict({ sessionId: session.id, dshSession: session, from_round: 0, to_round: 0, title: 'task', note: 'moved on' }).ok, true)
   assert.ok(!JSON.stringify(session.deriveMessages()).includes(initial))
   assert.ok(engine.retrieve({ sessionId: session.id, round: 0 }).content?.includes(initial))
 })
@@ -835,4 +837,80 @@ test('step details recover an unarchived pure workbench response only from an un
     engine.computeCostSummary(state)
     assert.equal(state.snapshots[0].isWorkbenchOnlyStep, undefined)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+
+test('session paths are contained and archive reads do not create directories', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-path-'))
+  try {
+    const store = new SidecarArchiveStore(root)
+    assert.equal(sanitizeSessionId('..'), 'default')
+    assert.equal(sanitizeSessionId('.'), 'default')
+    for (const id of ['..', '.', '../evil']) {
+      const safe = sanitizeSessionId(id)
+      assert.ok(safe && !safe.startsWith('.') && !safe.includes('..'))
+      const rel = relative(root, store.getSessionDir(id))
+      assert.ok(rel && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel))
+    }
+    assert.equal(store.loadState('unknown'), null)
+    assert.equal(store.readStepDetail('unknown', 1), null)
+    assert.equal(store.readRoundLines('unknown', 1), null)
+    assert.equal(existsSync(join(root, 'unknown')), false)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('web handles malformed session IDs and unexpected failures', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-web-errors-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: root, enableOnlinePricing: false })
+    const res = createMockRes()
+    await handleWorkbenchRequest(engine, createMockReq('GET', '/api/context-workbench/session/%E0%A4%A'), res)
+    assert.equal(res.statusCode, 400)
+    assert.deepEqual(JSON.parse(res.getBody()), { ok: false, error: 'Invalid session ID' })
+    engine.listSessions = () => { throw new Error('failure') }
+    const errorRes = createMockRes()
+    await handleWorkbenchRequest(engine, createMockReq('GET', '/api/context-workbench/sessions'), errorRes)
+    assert.equal(errorRes.statusCode, 500)
+    assert.deepEqual(JSON.parse(errorRes.getBody()), { ok: false, error: 'Internal server error' })
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('replay escapes dynamic eviction and pin text and protects script data', () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-replay-escape-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: root, enableOnlinePricing: false })
+    const state = engine.getOrCreateSession('x')
+    const hostile = '<img src=x onerror=alert(1)></script><script>alert(1)</script>'
+    state.evictions.push({ title: hostile, note: hostile, archiveFiles: [hostile] } as typeof state.evictions[number])
+    state.pins.push({ label: hostile, content: hostile, lines: hostile, archiveFile: hostile } as typeof state.pins[number])
+    const html = renderWorkbenchReplayHtml(state, 256000)
+    for (const expr of ['ev.title', 'ev.note', "ev.archiveFiles.join('、')", 'p.label', 'p.lines', 'p.content.slice(0, 420)', 'p.archiveFile']) {
+      assert.ok(html.includes(`escHtml(${expr})`), expr)
+    }
+    assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/)
+    assert.equal((html.match(/<\/script>/g) || []).length, 1)
+    assert.match(html, /replace\(\/"\/g, '&quot;'\).*replace\(\/'\/g, '&#39;'\)/)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('DSH model context window drives usage, projection and web responses', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wb-window-'))
+  try {
+    const engine = new WorkbenchEngine({ dataDir: join(root, 'workbench'), contextWindowTokens: 256000, enableOnlinePricing: false })
+    const cache = join(root, 'storages', 'session_projcache', 'sessions')
+    mkdirSync(cache, { recursive: true })
+    writeFileSync(join(cache, 'demo.json'), JSON.stringify({ record: { rows: { contextPressure: { val: { contextWindow: 1048576 } } } } }))
+    assert.equal(engine.getSessionContextWindowTokens('demo'), 1048576)
+    assert.match(engine.buildTailUsageMessage('demo')?.content[0].text ?? '', /1,?049K|1049K/)
+    const result = engine.projectRequest({ messages: [{ role: 'user', content: 'hello' }] }, 'demo')
+    assert.equal(result.breakdown.occupancyRatio, result.breakdown.totalDeskTokens / 1048576)
+    const res = createMockRes()
+    await handleWorkbenchRequest(engine, createMockReq('GET', '/api/context-workbench/session/demo'), res)
+    assert.equal(JSON.parse(res.getBody()).contextWindowTokens, 1048576)
+    const replay = createMockRes()
+    await handleWorkbenchRequest(engine, createMockReq('GET', '/api/context-workbench/session/demo/replay.html'), replay)
+    assert.match(replay.getBody(), /"contextWindowTokens":1048576/)
+    rmSync(join(cache, 'demo.json'))
+    assert.equal(engine.getSessionContextWindowTokens('demo'), 1048576)
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })

@@ -262,7 +262,7 @@ const COLORS = [
 ];
 let activeSegKey = null;
 function escHtml(s) {
-  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 function fmtK(n) { return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'K' : String(n); }
 function fmtRmb(n) {
@@ -504,16 +504,16 @@ const evEl = document.getElementById('evictionsList');
 const visibleEvs = (DATA.evictions || []).filter(ev => !ev.mergedInto);
 evEl.innerHTML = visibleEvs.length ? visibleEvs.map(ev => {
   const pct = ev.originalTokens > 0 ? Math.round(((ev.originalTokens - ev.noteTokens) / ev.originalTokens) * 100) : 0;
-  return '<div class="note-card"><div class="item-top"><span>' + ev.title + '</span><span class="pill-amber">第 ' + ev.fromRound + '–' + ev.toRound + ' 步 · 省 ' + pct + '%' + (ev.compacted ? ' · 已随兜底压缩' : '') + '</span></div>' +
-  '<div class="body">' + ev.note.replace(/</g, '&lt;') + '</div>' +
-  '<div class="foot"><span>' + fmtK(ev.originalTokens) + ' → ' + fmtK(ev.noteTokens) + ' Token</span><span>归档：' + ev.archiveFiles.join('、') + '</span></div></div>';
+  return '<div class="note-card"><div class="item-top"><span>' + escHtml(ev.title) + '</span><span class="pill-amber">第 ' + ev.fromRound + '–' + ev.toRound + ' 步 · 省 ' + pct + '%' + (ev.compacted ? ' · 已随兜底压缩' : '') + '</span></div>' +
+  '<div class="body">' + escHtml(ev.note) + '</div>' +
+  '<div class="foot"><span>' + fmtK(ev.originalTokens) + ' → ' + fmtK(ev.noteTokens) + ' Token</span><span>归档：' + escHtml(ev.archiveFiles.join('、')) + '</span></div></div>';
 }).join('') : '<div class="card-sub">暂无已收走的步骤便条。</div>';
 
 const pinEl = document.getElementById('pinsList');
 pinEl.innerHTML = DATA.pins.length ? DATA.pins.map(p =>
-  '<div class="pin-card"><div class="item-top"><span>' + p.label + '</span><span class="pill-rose">第 ' + p.round + ' 步' + (p.lines ? ' · L' + p.lines : '') + '</span></div>' +
-  '<div class="quote">' + p.content.slice(0, 420).replace(/</g, '&lt;') + (p.content.length > 420 ? '…' : '') + '</div>' +
-  '<div class="foot"><span>' + fmtK(p.tokens) + ' Token</span><span>归档：' + p.archiveFile + '</span></div></div>'
+  '<div class="pin-card"><div class="item-top"><span>' + escHtml(p.label) + '</span><span class="pill-rose">第 ' + p.round + ' 步' + (p.lines ? ' · L' + escHtml(p.lines) : '') + '</span></div>' +
+  '<div class="quote">' + escHtml(p.content.slice(0, 420)) + (p.content.length > 420 ? '…' : '') + '</div>' +
+  '<div class="foot"><span>' + fmtK(p.tokens) + ' Token</span><span>归档：' + escHtml(p.archiveFile) + '</span></div></div>'
 ).join('') : '<div class="card-sub">暂无固定内容。</div>';
 </script>
 </body>

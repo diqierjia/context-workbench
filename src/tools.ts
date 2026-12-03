@@ -44,10 +44,6 @@ export function registerWorkbenchTools(ctx: DshContextLike, engine: WorkbenchEng
             description:
               'Semantic note for your future self: conclusions, exact file paths/numbers/errors, ruled-out attempts and why they failed, and open leads.',
           },
-          force: {
-            type: 'boolean',
-            description: 'Set true to allow evicting a range smaller than the minimum token threshold.',
-          },
         },
         required: ['from_round', 'to_round', 'title', 'note'],
         additionalProperties: false,
@@ -65,7 +61,6 @@ export function registerWorkbenchTools(ctx: DshContextLike, engine: WorkbenchEng
           to_round: Number(args.to_round),
           title: String(args.title ?? ''),
           note: String(args.note ?? ''),
-          force: Boolean(args.force),
         })
         if (!res.ok && res.largestRounds && res.largestRounds.length > 0) {
           const hint = res.largestRounds.map(r => `#s${r.round} (${r.tokens} tok)`).join(', ')
