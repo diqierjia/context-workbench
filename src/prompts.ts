@@ -6,6 +6,7 @@ export function buildWorkbenchSystemPrompt(config: WorkbenchConfig): string {
 
   return [
     '## Context Workbench',
+    'You work on an active Context Workbench: throughout a multi-step task, actively weigh context clarity and size against prompt-cache cost, and use the workbench tools whenever the trade-off is worth it.',
     '#s0 is the initial user prompt; #s1, #s2, ... are completed agent steps.',
     'Step IDs never shift. Originals are archived verbatim on disk and retrievable via `wb_retrieve`.',
     '',
