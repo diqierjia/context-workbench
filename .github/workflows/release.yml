@@ -1,0 +1,94 @@
+name: Release npm package
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run checks and pack without publishing
+        type: boolean
+        default: false
+      tag:
+        description: Release tag (defaults to v followed by package version)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: npm-release-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+          registry-url: https://registry.npmjs.org
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@^11.15.0
+      - name: Verify version and tag
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="${REQUESTED_TAG:-v$version}"
+          fi
+          if [[ "$tag" != v* || "${tag#v}" != "$version" ]]; then
+            echo "Tag $tag must be v followed by package version $version"
+            exit 1
+          fi
+          if [ "$DRY_RUN" != true ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              echo "Tag $tag does not point to the checked-out commit"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - name: Pack release asset
+        run: |
+          asset="$(npm pack --silent --ignore-scripts)"
+          test -f "$asset"
+          echo "PACKAGE_ASSET=$asset" >> "$GITHUB_ENV"
+      - name: Publish to npm
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        run: |
+          status="$(curl --silent --show-error --location --retry 3 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/context-workbench-dsh/$VERSION")"
+          case "$status" in
+            200) echo "Version $VERSION is already published; skipping npm publish." ;;
+            404) npm publish "$PACKAGE_ASSET" --provenance --access public ;;
+            *) echo "Unable to check npm registry (HTTP $status)"; exit 1 ;;
+          esac
+      - name: Create or update GitHub Release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>release-error.txt; then
+            gh release upload "$RELEASE_TAG" "$PACKAGE_ASSET" --clobber
+          elif grep -qi 'release not found\|HTTP 404' release-error.txt; then
+            gh release create "$RELEASE_TAG" "$PACKAGE_ASSET" --target "$GITHUB_SHA" --generate-notes --title "$RELEASE_TAG"
+          else
+            cat release-error.txt >&2
+            exit 1
+          fi

@@ -4,6 +4,17 @@
   "description": "Reversible, model-driven workbench context management for DeepSeek Harness — evict noise with semantic notes, pin invariants, retrieve verbatim originals, and inspect your desk live.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/diqierjia/context-workbench.git"
+  },
+  "homepage": "https://github.com/diqierjia/context-workbench#readme",
+  "bugs": {
+    "url": "https://github.com/diqierjia/context-workbench/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "deepseek-harness",
     "dsh-plugin",
