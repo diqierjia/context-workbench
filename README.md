@@ -40,14 +40,21 @@
 
 ## 安装与试用
 
-### 方式一：直接安装本地 `.tgz` 包（推荐先试效果）
+### 方式一：从 npm 直接安装（推荐）
 
 ```bash
-dsh plugin add ./context-workbench-dsh-0.2.7.tgz
+dsh plugin add context-workbench-dsh
 dsh web
 ```
 
-### 方式二：从源码开发与测试
+### 方式二：直接安装本地 `.tgz` 包
+
+```bash
+dsh plugin add ./context-workbench-dsh-0.2.8.tgz
+dsh web
+```
+
+### 方式三：从源码开发与测试
 
 ```bash
 npm install
